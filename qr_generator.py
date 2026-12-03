@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""qr-code-generator — generate a QR code PNG from text, a URL, or WiFi credentials.
+"""qr-code-generator — generate a QR code PNG or SVG from text, a URL, or WiFi credentials.
 
 Usage:
     python qr_generator.py --text "Hello, world!" --out hello.png
     python qr_generator.py --url https://example.com --out site.png
     python qr_generator.py --wifi "My Network" --password "s3cr3t!" --auth WPA --out wifi.png
+    python qr_generator.py --text "Hello, world!" --format svg --out hello.svg
 
 Requires Python 3.10+ and the packages in requirements.txt (qrcode, Pillow).
 """
@@ -18,8 +19,9 @@ import sys
 import qrcode
 from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, ERROR_CORRECT_Q
 from qrcode.exceptions import DataOverflowError
+from qrcode.image.svg import SvgImage
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 ERROR_CORRECTION_LEVELS = {
     "L": ERROR_CORRECT_L,  # ~7% of codewords can be restored
@@ -51,12 +53,12 @@ def build_wifi_payload(ssid: str, password: str | None, auth: str) -> str:
     auth = auth.upper()
     if auth not in AUTH_TYPES:
         raise ValueError(f"invalid auth type {auth!r}; expected one of: {', '.join(AUTH_TYPES)}")
-    if not ssid:
+    if not ssid or not ssid.strip():
         raise ValueError("WiFi SSID must not be empty")
     if auth == "NOPASS":
         # No password field for open networks; ignore any --password given.
         return f"WIFI:T:nopass;S:{escape_wifi_value(ssid)};;"
-    if password is None:
+    if password is None or password == "":
         raise ValueError(f"--password is required for auth type {auth!r}")
     return (
         f"WIFI:T:{auth};S:{escape_wifi_value(ssid)};"
@@ -75,7 +77,7 @@ def normalise_url(url: str) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="qr_generator.py",
-        description="Generate a QR code PNG from text, a URL, or WiFi credentials.",
+        description="Generate a QR code PNG or SVG from text, a URL, or WiFi credentials.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
@@ -90,10 +92,17 @@ def build_parser() -> argparse.ArgumentParser:
                         choices=AUTH_TYPES,
                         help="WiFi security type: WPA, WEP or nopass (default: WPA)")
     parser.add_argument("--out", metavar="PATH", default="qr.png",
-                        help="output PNG path (default: qr.png)")
+                        help="output path (default: qr.png; extension is adjusted to "
+                             "match --format when it does not already)")
+    parser.add_argument("--format", metavar="FORMAT", default="png",
+                        choices=("png", "svg"),
+                        help="output format: png (default) or svg (scalable vector)")
+    parser.add_argument("--svg", action="store_const", const="svg", dest="format",
+                        help="shorthand for --format svg")
     parser.add_argument("--box-size", "--size", dest="box_size", metavar="PX",
                         type=int, default=10,
-                        help="pixels per QR module (default: 10)")
+                        help="pixels per QR module for PNG output (default: 10; "
+                             "ignored for SVG, which scales freely)")
     parser.add_argument("--border", metavar="MODULES", type=int, default=4,
                         help="quiet-zone width in modules, minimum 4 recommended (default: 4)")
     parser.add_argument("--error-correction", metavar="LEVEL", default="M",
@@ -115,13 +124,35 @@ def resolve_payload(args: argparse.Namespace) -> str:
     return build_wifi_payload(args.wifi, args.password, args.auth)
 
 
+def resolve_output_path(out_path: str, fmt: str) -> str:
+    """Make the output filename match the requested format.
+
+    If the user asked for SVG but gave a ``.png`` name (or the default
+    ``qr.png``), swap the extension to ``.svg`` so the file contents and
+    the filename agree. An explicitly ``.svg`` name is left untouched.
+    """
+    if fmt == "svg" and not out_path.lower().endswith(".svg"):
+        return os.path.splitext(out_path)[0] + ".svg"
+    if fmt == "png" and out_path.lower().endswith(".svg"):
+        return os.path.splitext(out_path)[0] + ".png"
+    return out_path
+
+
 def generate_qr(payload: str, out_path: str, box_size: int, border: int,
-                error_correction: str) -> tuple[int, int]:
-    """Render *payload* as a QR code PNG. Returns (version, pixel size)."""
+                error_correction: str, fmt: str = "png") -> tuple[int, str, str]:
+    """Render *payload* as a QR code in PNG or SVG format.
+
+    Returns ``(version, resolved_output_path, size_description)`` where the
+    size is ``"<px>x<px> px"`` for PNG and ``"<n>x<n> modules"`` for SVG.
+    """
     if box_size < 1:
         raise ValueError("--box-size/--size must be at least 1")
     if border < 0:
         raise ValueError("--border must be 0 or greater")
+    if fmt not in ("png", "svg"):
+        raise ValueError(f"unsupported format {fmt!r}; expected 'png' or 'svg'")
+
+    out_path = resolve_output_path(out_path, fmt)
 
     qr = qrcode.QRCode(
         version=None,  # auto-select the smallest version that fits
@@ -139,19 +170,30 @@ def generate_qr(payload: str, out_path: str, box_size: int, border: int,
             "use a lower error correction level"
         ) from None
 
-    img = qr.make_image(fill_color="black", back_color="white")
     parent = os.path.dirname(os.path.abspath(out_path))
     os.makedirs(parent, exist_ok=True)
+    if fmt == "svg":
+        # Vector output: one <rect> per dark module, scalable to any size.
+        # SvgImage ignores box_size (each module is 1 unit); --box-size
+        # therefore only affects PNG.
+        img = qr.make_image(fill_color="black", back_color="white",
+                            image_factory=SvgImage)
+        img.save(out_path)
+        side = qr.modules_count + 2 * border
+        return qr.version, out_path, f"{side}x{side} modules"
+
+    img = qr.make_image(fill_color="black", back_color="white")
     img.save(out_path)
-    return qr.version, img.size[0]
+    return qr.version, out_path, f"{img.size[0]}x{img.size[1]} px"
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         payload = resolve_payload(args)
-        version, px = generate_qr(
-            payload, args.out, args.box_size, args.border, args.error_correction
+        version, out_path, size = generate_qr(
+            payload, args.out, args.box_size, args.border,
+            args.error_correction, args.format,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -160,8 +202,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: cannot write {args.out!r}: {exc.strerror or exc}", file=sys.stderr)
         return 1
 
-    print(f"QR code written to {args.out} "
-          f"(version {version}, {px}x{px} px, error correction {args.error_correction})")
+    print(f"QR code written to {out_path} "
+          f"(version {version}, {size}, {args.format.upper()}, "
+          f"error correction {args.error_correction})")
     return 0
 
 

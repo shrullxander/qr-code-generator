@@ -1,7 +1,8 @@
 # qr-code-generator
 
-A small, dependency-light command-line tool that generates a QR code PNG
-from plain text, a URL, or WiFi credentials. Offline, no accounts, no keys.
+A small, dependency-light command-line tool that generates a QR code **PNG
+or SVG** from plain text, a URL, or WiFi credentials. Offline, no accounts,
+no keys.
 
 ## Install
 
@@ -25,7 +26,15 @@ python qr_generator.py --wifi "My Network" --password "s3cr3t!" --auth WPA --out
 
 # Open network (no password)
 python qr_generator.py --wifi "Coffee Shop" --auth nopass --out wifi-open.png
+
+# SVG output — scalable vector, ideal for print (use --svg as shorthand)
+python qr_generator.py --url https://example.com --format svg --out site.svg
+python qr_generator.py --text "Hello, world!" --svg --out hello.svg
 ```
+
+> If the `--out` name ends in `.png` but you asked for SVG (or vice versa),
+> the extension is swapped automatically so the filename always matches the
+> file contents — e.g. `--format svg --out site.png` writes `site.svg`.
 
 ### Options
 
@@ -36,8 +45,10 @@ python qr_generator.py --wifi "Coffee Shop" --auth nopass --out wifi-open.png
 | `--wifi SSID` | WiFi network name (SSID) to encode | — |
 | `--password PASSWORD` | WiFi password (required unless `--auth nopass`) | — |
 | `--auth {WPA,WEP,nopass}` | WiFi security type | `WPA` |
-| `--out PATH` | Output PNG path | `qr.png` |
-| `--box-size, --size PX` | Pixels per QR module | `10` |
+| `--out PATH` | Output path (extension adjusted to match `--format`) | `qr.png` |
+| `--format {png,svg}` | Output format: `png` (raster) or `svg` (vector) | `png` |
+| `--svg` | Shorthand for `--format svg` | — |
+| `--box-size, --size PX` | Pixels per QR module (PNG only; SVG scales freely) | `10` |
 | `--border MODULES` | Quiet-zone width in modules | `4` |
 | `--error-correction {L,M,Q,H}` | Error correction level (L ~7%, M ~15%, Q ~25%, H ~30%) | `M` |
 | `--version` | Print version and exit | — |
@@ -52,11 +63,17 @@ python qr_generator.py --url https://example.com/menu --error-correction H --box
 
 # Small code for a screen
 python qr_generator.py --text "Table 12" --box-size 6 --border 2 --out table12.png
+
+# Crisp vector code for a poster or logo sheet (scales to any size)
+python qr_generator.py --url https://example.com/menu --error-correction H --svg --out menu.svg
 ```
 
 ## Honest limits
 
-- **PNG only.** No SVG, EPS, or other output formats.
+- **PNG or SVG only.** No EPS, PDF, or other output formats.
+- **SVG output is one `<rect>` per dark module** (via `qrcode`'s
+  `SvgImage`), black on white. `--box-size` has no effect on SVG —
+  the vector scales freely, so size it in your layout instead.
 - **Black on white only.** No custom colors, logos, or embedded images in the
   code (those also reduce scannability).
 - **Data capacity is finite.** A QR code holds at most ~2,953 bytes of binary
