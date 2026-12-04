@@ -6,6 +6,8 @@ Usage:
     python qr_generator.py --url https://example.com --out site.png
     python qr_generator.py --wifi "My Network" --password "s3cr3t!" --auth WPA --out wifi.png
     python qr_generator.py --text "Hello, world!" --format svg --out hello.svg
+    python qr_generator.py --url https://example.com --error-correction H --out sturdy.png
+    python qr_generator.py --text "Hello, world!" --ec h --out hello.png  # --ec, lowercase ok
 
 Requires Python 3.10+ and the packages in requirements.txt (qrcode, Pillow).
 """
@@ -21,7 +23,7 @@ from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, 
 from qrcode.exceptions import DataOverflowError
 from qrcode.image.svg import SvgImage
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 ERROR_CORRECTION_LEVELS = {
     "L": ERROR_CORRECT_L,  # ~7% of codewords can be restored
@@ -31,6 +33,42 @@ ERROR_CORRECTION_LEVELS = {
 }
 
 AUTH_TYPES = ("WPA", "WEP", "NOPASS")
+
+# WPA passphrases are 8-63 ASCII characters. A WEP key is 5 or 13 ASCII
+# characters, or 10 or 26 hex digits (the 64-bit / 128-bit key forms).
+WEP_ASCII_LENGTHS = (5, 13)
+WEP_HEX_LENGTHS = (10, 26)
+
+
+def _reject_control_chars(value: str, what: str) -> None:
+    """Reject control characters: the WIFI: format has no escaping for them,
+    so a newline (or similar) smuggled into an SSID/password would produce
+    a malformed payload that scanners parse unpredictably."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"{what} must not contain control characters")
+
+
+def validate_wifi_password(password: str, auth: str) -> None:
+    """Reject passwords the WiFi standard itself would reject, so the tool
+    never emits a QR code a phone cannot join with."""
+    if auth == "WPA":
+        if not 8 <= len(password) <= 63:
+            raise ValueError(
+                "WPA password must be 8-63 characters "
+                f"(got {len(password)}); a shorter passphrase cannot join "
+                "a WPA network"
+            )
+    elif auth == "WEP":
+        if len(password) in WEP_ASCII_LENGTHS:
+            return
+        if len(password) in WEP_HEX_LENGTHS and all(
+            ch in "0123456789abcdefABCDEF" for ch in password
+        ):
+            return
+        raise ValueError(
+            "WEP password must be 5 or 13 ASCII characters, or 10 or 26 "
+            f"hex digits (got {len(password)} characters)"
+        )
 
 
 def escape_wifi_value(value: str) -> str:
@@ -55,11 +93,16 @@ def build_wifi_payload(ssid: str, password: str | None, auth: str) -> str:
         raise ValueError(f"invalid auth type {auth!r}; expected one of: {', '.join(AUTH_TYPES)}")
     if not ssid or not ssid.strip():
         raise ValueError("WiFi SSID must not be empty")
+    if len(ssid) > 32:
+        raise ValueError(f"WiFi SSID must be at most 32 characters (got {len(ssid)})")
+    _reject_control_chars(ssid, "WiFi SSID")
     if auth == "NOPASS":
         # No password field for open networks; ignore any --password given.
         return f"WIFI:T:nopass;S:{escape_wifi_value(ssid)};;"
     if password is None or password == "":
         raise ValueError(f"--password is required for auth type {auth!r}")
+    _reject_control_chars(password, "WiFi password")
+    validate_wifi_password(password, auth)
     return (
         f"WIFI:T:{auth};S:{escape_wifi_value(ssid)};"
         f"P:{escape_wifi_value(password)};;"
@@ -105,9 +148,10 @@ def build_parser() -> argparse.ArgumentParser:
                              "ignored for SVG, which scales freely)")
     parser.add_argument("--border", metavar="MODULES", type=int, default=4,
                         help="quiet-zone width in modules, minimum 4 recommended (default: 4)")
-    parser.add_argument("--error-correction", metavar="LEVEL", default="M",
-                        choices=list(ERROR_CORRECTION_LEVELS),
-                        help="error correction level: L, M, Q or H (default: M)")
+    parser.add_argument("--error-correction", "--ec", metavar="LEVEL", default="M",
+                        type=str.upper, choices=list(ERROR_CORRECTION_LEVELS),
+                        help="error correction level: L, M, Q or H "
+                             "(default: M; lowercase accepted)")
     return parser
 
 
@@ -164,6 +208,15 @@ def generate_qr(payload: str, out_path: str, box_size: int, border: int,
     try:
         qr.make(fit=True)
     except DataOverflowError:
+        raise ValueError(
+            "data is too large to fit in a QR code "
+            f"(error correction {error_correction}); shorten the input or "
+            "use a lower error correction level"
+        ) from None
+    except ValueError:
+        # qrcode 8.x raises plain ValueError ("Invalid version (was 41,
+        # expected 1 to 40)") instead of DataOverflowError once the payload
+        # exceeds even version 40; same situation, same friendly message.
         raise ValueError(
             "data is too large to fit in a QR code "
             f"(error correction {error_correction}); shorten the input or "

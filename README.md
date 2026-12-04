@@ -50,7 +50,7 @@ python qr_generator.py --text "Hello, world!" --svg --out hello.svg
 | `--svg` | Shorthand for `--format svg` | — |
 | `--box-size, --size PX` | Pixels per QR module (PNG only; SVG scales freely) | `10` |
 | `--border MODULES` | Quiet-zone width in modules | `4` |
-| `--error-correction {L,M,Q,H}` | Error correction level (L ~7%, M ~15%, Q ~25%, H ~30%) | `M` |
+| `--error-correction, --ec {L,M,Q,H}` | Error correction level (L ~7%, M ~15%, Q ~25%, H ~30%); lowercase accepted | `M` |
 | `--version` | Print version and exit | — |
 
 Exactly one of `--text`, `--url`, or `--wifi` is required.
@@ -60,6 +60,9 @@ Exactly one of `--text`, `--url`, or `--wifi` is required.
 ```bash
 # Large, high-redundancy code for a printed poster
 python qr_generator.py --url https://example.com/menu --error-correction H --box-size 16 --out menu.png
+
+# Same thing, shorter: --ec accepts lowercase too
+python qr_generator.py --url https://example.com/menu --ec h --box-size 16 --out menu.png
 
 # Small code for a screen
 python qr_generator.py --text "Table 12" --box-size 6 --border 2 --out table12.png
@@ -81,7 +84,11 @@ python qr_generator.py --url https://example.com/menu --error-correction H --svg
   clear error instead of producing a broken image.
 - **WiFi payloads follow the de-facto `WIFI:T:...;S:...;P:...;;` format.**
   It works on Android and iOS, but it is not an official standard, so a
-  rare scanner app may not recognise it.
+  rare scanner app may not recognise it. Passwords are validated before
+  encoding: WPA needs 8–63 characters, WEP needs 5/13 ASCII characters or
+  10/26 hex digits, SSIDs are at most 32 characters, and control characters
+  (e.g. newlines) are rejected — a code that cannot join the network is
+  refused instead of printed.
 - **No validation that a URL exists or is reachable.** The tool encodes the
   string you give it; a typo'd URL still produces a valid QR code that
   points at the typo'd URL.
