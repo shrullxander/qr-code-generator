@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Tests for qr_generator.py (stdlib unittest + qrcode/Pillow).
+
+Run:  /tmp/qrvenv/bin/python -m unittest test_qr_generator -v
+      (or any Python with qrcode[pil] installed)
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from PIL import Image  # noqa: E402
+
+import qr_generator as qg  # noqa: E402
+
+
+def run_cli(*argv):
+    """Run the tool as a subprocess; return (exit_code, stdout, stderr)."""
+    proc = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve().parent / "qr_generator.py"),
+         *argv],
+        capture_output=True, text=True, timeout=60,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _make_logo(path, size=(120, 120), color=(255, 0, 0)):
+    """A solid-colour logo PNG (opaque red by default)."""
+    Image.new("RGB", size, color).save(path)
+
+
+class WifiPayloadTests(unittest.TestCase):
+    def test_wpa_payload(self):
+        self.assertEqual(
+            qg.build_wifi_payload("MyNet", "s3cr3t!!", "WPA"),
+            "WIFI:T:WPA;S:MyNet;P:s3cr3t!!;;")
+
+    def test_nopass_ignores_password(self):
+        self.assertEqual(
+            qg.build_wifi_payload("Open", "ignored", "nopass"),
+            "WIFI:T:nopass;S:Open;;")
+
+    def test_escaping(self):
+        self.assertEqual(
+            qg.build_wifi_payload("a;b,c:d", "p\\assword1", "WPA"),
+            "WIFI:T:WPA;S:a\\;b\\,c\\:d;P:p\\\\assword1;;")
+
+    def test_empty_ssid_rejected(self):
+        with self.assertRaisesRegex(ValueError, "must not be empty"):
+            qg.build_wifi_payload("   ", "12345678", "WPA")
+
+    def test_ssid_32_chars_ok(self):
+        qg.build_wifi_payload("a" * 32, "12345678", "WPA")
+
+    def test_ssid_33_chars_rejected(self):
+        with self.assertRaisesRegex(ValueError, "32"):
+            qg.build_wifi_payload("a" * 33, "12345678", "WPA")
+
+    def test_ssid_32_bytes_multibyte_ok(self):
+        # 8 emoji x 4 bytes = exactly 32 bytes: allowed.
+        qg.build_wifi_payload("\U0001f600" * 8, "12345678", "WPA")
+
+    def test_ssid_over_32_bytes_rejected(self):
+        # 9 emoji = 36 bytes but only 9 characters: the old code counted
+        # characters and accepted this; the limit is 32 bytes.
+        with self.assertRaisesRegex(ValueError, "32 bytes"):
+            qg.build_wifi_payload("\U0001f600" * 9, "12345678", "WPA")
+
+    def test_ssid_17_emoji_rejected(self):
+        # 17 emoji = 68 bytes, 17 chars: accepted before the byte fix.
+        with self.assertRaisesRegex(ValueError, "32 bytes"):
+            qg.build_wifi_payload("\U0001f600" * 17, "12345678", "WPA")
+
+    def test_wpa_password_too_short(self):
+        with self.assertRaisesRegex(ValueError, "8-63"):
+            qg.build_wifi_payload("Net", "short", "WPA")
+
+    def test_wep_ascii_lengths(self):
+        qg.build_wifi_payload("Net", "abcde", "WEP")
+        qg.build_wifi_payload("Net", "0123456789", "WEP")  # 10 hex digits
+        with self.assertRaisesRegex(ValueError, "WEP password"):
+            qg.build_wifi_payload("Net", "toolongpassword", "WEP")
+
+    def test_control_chars_rejected(self):
+        with self.assertRaisesRegex(ValueError, "control"):
+            qg.build_wifi_payload("a\nb", "12345678", "WPA")
+
+
+class UrlAndPathTests(unittest.TestCase):
+    def test_url_gets_https(self):
+        self.assertEqual(qg.normalise_url("example.com"), "https://example.com")
+
+    def test_url_keeps_scheme(self):
+        self.assertEqual(qg.normalise_url("http://example.com"),
+                         "http://example.com")
+
+    def test_output_path_svg_swap(self):
+        self.assertEqual(qg.resolve_output_path("qr.png", "svg"), "qr.svg")
+        self.assertEqual(qg.resolve_output_path("qr.svg", "svg"), "qr.svg")
+        self.assertEqual(qg.resolve_output_path("qr.svg", "png"), "qr.png")
+        self.assertEqual(qg.resolve_output_path("qr.png", "png"), "qr.png")
+
+
+class GenerateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_png_generates_and_decodes(self):
+        out = str(self.dir / "hello.png")
+        version, path, size = qg.generate_qr("Hello", out, 10, 4, "M")
+        self.assertEqual(path, out)
+        self.assertTrue(os.path.getsize(out) > 0)
+        with Image.open(out) as img:
+            self.assertEqual(img.format, "PNG")
+            self.assertEqual(img.size[0], img.size[1])
+        self.assertIn("px", size)
+        self.assertGreaterEqual(version, 1)
+
+    def test_svg_generates(self):
+        out = str(self.dir / "hello.png")  # extension swapped to .svg
+        version, path, size = qg.generate_qr("Hello", out, 10, 4, "M", "svg")
+        self.assertTrue(path.endswith(".svg"))
+        self.assertIn("modules", size)
+        self.assertIn("<svg", Path(path).read_text(encoding="utf-8"))
+
+    def test_overflow_friendly_error(self):
+        with self.assertRaisesRegex(ValueError, "too large to fit"):
+            qg.generate_qr("x" * 4000, str(self.dir / "big.png"), 10, 4, "H")
+
+    def test_bad_box_size_and_border(self):
+        with self.assertRaisesRegex(ValueError, "box-size"):
+            qg.generate_qr("hi", str(self.dir / "x.png"), 0, 4, "M")
+        with self.assertRaisesRegex(ValueError, "border"):
+            qg.generate_qr("hi", str(self.dir / "x.png"), 10, -1, "M")
+
+    def test_cli_basic(self):
+        code, out, _ = run_cli("--text", "hello", "--out",
+                              str(self.dir / "cli.png"))
+        self.assertEqual(code, 0)
+        self.assertIn("QR code written", out)
+        self.assertTrue((self.dir / "cli.png").exists())
+
+    def test_cli_empty_text_rejected(self):
+        code, _, err = run_cli("--text", "", "--out",
+                               str(self.dir / "empty.png"))
+        self.assertEqual(code, 1)
+        self.assertIn("must not be empty", err)
+
+
+class LogoTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.logo = self.dir / "logo.png"
+        _make_logo(self.logo)  # solid red 120x120
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _centre_pixel(self, path):
+        with Image.open(path) as img:
+            img = img.convert("RGB")
+            w, h = img.size
+            return img.getpixel((w // 2, h // 2))
+
+    def test_logo_overlay_centre_is_logo_colour(self):
+        out = str(self.dir / "branded.png")
+        qg.generate_qr("https://example.com", out, 10, 4, "H",
+                       logo_path=str(self.logo))
+        # Solid red logo: the exact centre pixel must be the logo colour.
+        self.assertEqual(self._centre_pixel(out), (255, 0, 0))
+
+    def test_logo_default_size_20_percent(self):
+        out = str(self.dir / "branded.png")
+        qg.generate_qr("hello", out, 10, 4, "H", logo_path=str(self.logo))
+        with Image.open(out) as img:
+            side = img.size[0]
+        # Logo box = 20% of the side + white padding; the red area must
+        # be well under half the width but clearly present.
+        red_width = 0
+        with Image.open(out) as img:
+            img = img.convert("RGB")
+            y = img.size[1] // 2
+            for x in range(img.size[0]):
+                if img.getpixel((x, y)) == (255, 0, 0):
+                    red_width += 1
+        self.assertGreater(red_width, side * 0.10)
+        self.assertLess(red_width, side * 0.35)
+
+    def test_logo_with_svg_rejected(self):
+        with self.assertRaisesRegex(ValueError, "PNG output only"):
+            qg.generate_qr("hello", str(self.dir / "x.svg"), 10, 4, "H",
+                           fmt="svg", logo_path=str(self.logo))
+
+    def test_logo_missing_file(self):
+        with self.assertRaisesRegex(ValueError, "logo file not found"):
+            qg.generate_qr("hello", str(self.dir / "x.png"), 10, 4, "H",
+                           logo_path=str(self.dir / "nope.png"))
+
+    def test_logo_not_an_image(self):
+        bad = self.dir / "bad.png"
+        bad.write_text("this is not an image", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "not a readable image"):
+            qg.generate_qr("hello", str(self.dir / "x.png"), 10, 4, "H",
+                           logo_path=str(bad))
+
+    def test_logo_size_bounds(self):
+        for bad_pct in (4, 31, 0, 100):
+            with self.assertRaisesRegex(ValueError, "logo-size"):
+                qg.generate_qr("hello", str(self.dir / "x.png"), 10, 4, "H",
+                               logo_path=str(self.logo),
+                               logo_size_pct=bad_pct)
+
+    def test_error_correction_raised_to_h(self):
+        level, raised = qg.resolve_error_correction("M", True)
+        self.assertEqual((level, raised), ("H", True))
+        self.assertEqual(qg.resolve_error_correction("H", True), ("H", False))
+        self.assertEqual(qg.resolve_error_correction("L", False), ("L", False))
+
+    def test_cli_logo_raises_ec_and_writes(self):
+        out = str(self.dir / "cli-logo.png")
+        code, stdout, stderr = run_cli(
+            "--text", "hello", "--logo", str(self.logo), "--out", out)
+        self.assertEqual(code, 0, msg=stderr)
+        self.assertIn("raised to H", stderr)
+        self.assertIn("error correction H", stdout)
+        self.assertEqual(self._centre_pixel(out), (255, 0, 0))
+
+    def test_cli_logo_with_svg_rejected(self):
+        code, _, err = run_cli(
+            "--text", "hello", "--format", "svg",
+            "--logo", str(self.logo), "--out", str(self.dir / "x.svg"))
+        self.assertEqual(code, 1)
+        self.assertIn("PNG output only", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -51,6 +51,8 @@ python qr_generator.py --text "Hello, world!" --svg --out hello.svg
 | `--box-size, --size PX` | Pixels per QR module (PNG only; SVG scales freely) | `10` |
 | `--border MODULES` | Quiet-zone width in modules | `4` |
 | `--error-correction, --ec {L,M,Q,H}` | Error correction level (L ~7%, M ~15%, Q ~25%, H ~30%); lowercase accepted | `M` |
+| `--logo FILE` | Image file to overlay at the centre of the code (PNG only) | — |
+| `--logo-size PCT` | Logo size as a percentage of the code's side (5–30) | `20` |
 | `--version` | Print version and exit | — |
 
 Exactly one of `--text`, `--url`, or `--wifi` is required.
@@ -69,6 +71,13 @@ python qr_generator.py --text "Table 12" --box-size 6 --border 2 --out table12.p
 
 # Crisp vector code for a poster or logo sheet (scales to any size)
 python qr_generator.py --url https://example.com/menu --error-correction H --svg --out menu.svg
+
+# Branded code with a centre logo (PNG only; error correction is
+# raised to H automatically so it still scans)
+python qr_generator.py --url https://example.com --logo logo.png --out branded.png
+
+# Smaller logo (15% of the code's side)
+python qr_generator.py --url https://example.com --logo logo.png --logo-size 15 --out branded.png
 ```
 
 ## Honest limits
@@ -77,8 +86,13 @@ python qr_generator.py --url https://example.com/menu --error-correction H --svg
 - **SVG output is one `<rect>` per dark module** (via `qrcode`'s
   `SvgImage`), black on white. `--box-size` has no effect on SVG —
   the vector scales freely, so size it in your layout instead.
-- **Black on white only.** No custom colors, logos, or embedded images in the
-  code (those also reduce scannability).
+- **Black on white only.** No custom colors in the code itself. A centre
+  logo is supported with `--logo FILE` (PNG output only): the logo is
+  scaled to 5–30% of the code's side (default 20%), pasted over a white
+  backing, and error correction is raised to H automatically unless
+  already H — a logo covers part of the code, so the extra redundancy
+  keeps it scannable. Keep the logo small (≤20%) for the most reliable
+  scans, and test the result with a phone before printing.
 - **Data capacity is finite.** A QR code holds at most ~2,953 bytes of binary
   data (less at higher error-correction levels). Very long inputs fail with a
   clear error instead of producing a broken image.
@@ -86,7 +100,8 @@ python qr_generator.py --url https://example.com/menu --error-correction H --svg
   It works on Android and iOS, but it is not an official standard, so a
   rare scanner app may not recognise it. Passwords are validated before
   encoding: WPA needs 8–63 characters, WEP needs 5/13 ASCII characters or
-  10/26 hex digits, SSIDs are at most 32 characters, and control characters
+  10/26 hex digits, SSIDs are at most 32 bytes in UTF-8 (multibyte
+  characters count for more than one), and control characters
   (e.g. newlines) are rejected — a code that cannot join the network is
   refused instead of printed.
 - **No validation that a URL exists or is reachable.** The tool encodes the
