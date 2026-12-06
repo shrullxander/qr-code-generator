@@ -10,6 +10,8 @@ Usage:
     python qr_generator.py --text "Hello, world!" --ec h --out hello.png  # --ec, lowercase ok
     python qr_generator.py --text "Hello, world!" --logo logo.png --out branded.png
     python qr_generator.py --url https://example.com --logo logo.png --logo-size 25 --out site.png
+    python qr_generator.py --batch payloads.txt --out-dir codes/
+    python qr_generator.py --batch payloads.txt --format svg --out-dir codes/
 
 Requires Python 3.10+ and the packages in requirements.txt (qrcode, Pillow).
 """
@@ -26,7 +28,7 @@ from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, 
 from qrcode.exceptions import DataOverflowError
 from qrcode.image.svg import SvgImage
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 ERROR_CORRECTION_LEVELS = {
     "L": ERROR_CORRECT_L,  # ~7% of codewords can be restored
@@ -135,19 +137,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
-    source = parser.add_mutually_exclusive_group(required=True)
+    source = parser.add_mutually_exclusive_group(required=False)
     source.add_argument("--text", metavar="TEXT", help="plain text to encode")
     source.add_argument("--url", metavar="URL", help="URL to encode")
     source.add_argument("--wifi", metavar="SSID", help="WiFi network name (SSID) to encode")
+    parser.add_argument("--batch", metavar="FILE", default=None,
+                        help="batch mode: read one payload per line from "
+                             "FILE (blank lines and #-comments skipped) and "
+                             "write one QR code per line into --out-dir; "
+                             "cannot be combined with --text/--url/--wifi "
+                             "or --out")
+    parser.add_argument("--out-dir", metavar="DIR", default="qr-batch",
+                        help="output directory for --batch mode "
+                             "(default: qr-batch)")
 
     parser.add_argument("--password", metavar="PASSWORD", default=None,
                         help="WiFi password (required with --wifi unless --auth nopass)")
     parser.add_argument("--auth", metavar="TYPE", default="WPA", type=str.upper,
                         choices=AUTH_TYPES,
                         help="WiFi security type: WPA, WEP or nopass (default: WPA)")
-    parser.add_argument("--out", metavar="PATH", default="qr.png",
+    parser.add_argument("--out", metavar="PATH", default=None,
                         help="output path (default: qr.png; extension is adjusted to "
-                             "match --format when it does not already)")
+                             "match --format when it does not already); "
+                             "not used with --batch (see --out-dir)")
     parser.add_argument("--format", metavar="FORMAT", default="png",
                         choices=("png", "svg"),
                         help="output format: png (default) or svg (scalable vector)")
@@ -273,6 +285,15 @@ def generate_qr(payload: str, out_path: str, box_size: int, border: int,
         raise ValueError("--box-size/--size must be at least 1")
     if border < 0:
         raise ValueError("--border must be 0 or greater")
+    if not 5 <= logo_size_pct <= 30:
+        # Validated here, not only inside apply_logo(): without a logo
+        # the check never ran, so `--logo-size 31` on its own was
+        # silently accepted and the user never learned the value was
+        # out of range. (apply_logo keeps its own check as well.)
+        raise ValueError(
+            f"--logo-size must be between 5 and 30 (got {logo_size_pct}); "
+            "a larger logo covers too much of the code to scan reliably"
+        )
     if fmt not in ("png", "svg"):
         raise ValueError(f"unsupported format {fmt!r}; expected 'png' or 'svg'")
     if logo_path is not None and fmt == "svg":
@@ -327,17 +348,108 @@ def generate_qr(payload: str, out_path: str, box_size: int, border: int,
     return qr.version, out_path, f"{img.size[0]}x{img.size[1]} px"
 
 
+def run_batch(batch_path: str, out_dir: str, box_size: int, border: int,
+              error_correction: str, fmt: str = "png",
+              logo_path: str | None = None,
+              logo_size_pct: int = 20) -> int:
+    """Batch mode: one QR code per payload line in *batch_path*.
+
+    Blank lines and lines starting with ``#`` (comments) are skipped;
+    every other line is stripped and becomes one QR code named
+    ``qr-001.png``, ``qr-002.png``, ... inside *out_dir* (created if
+    needed; numbering is zero-padded to the number of payloads).
+    --format/--box-size/--border/--error-correction/--logo apply to
+    every code. Stops at the first line that fails, naming its line
+    number; codes already written stay on disk. Returns an exit code.
+    """
+    try:
+        with open(batch_path, encoding="utf-8") as f:
+            raw_lines = f.read().splitlines()
+    except FileNotFoundError:
+        print(f"error: batch file not found: {batch_path}", file=sys.stderr)
+        return 1
+    except IsADirectoryError:
+        print(f"error: batch path is a directory, not a file: {batch_path}",
+              file=sys.stderr)
+        return 1
+    except UnicodeDecodeError:
+        print(f"error: batch file is not valid UTF-8 text: {batch_path}",
+              file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"error: cannot read batch file {batch_path}: "
+              f"{exc.strerror or exc}", file=sys.stderr)
+        return 1
+    payloads: list[tuple[int, str]] = []
+    for lineno, line in enumerate(raw_lines, start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        payloads.append((lineno, stripped))
+    if not payloads:
+        print(f"error: batch file {batch_path} contains no payloads "
+              "(blank lines and #-comments only)", file=sys.stderr)
+        return 1
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as exc:
+        print(f"error: cannot create output directory {out_dir!r}: "
+              f"{exc.strerror or exc}", file=sys.stderr)
+        return 1
+    width = max(3, len(str(len(payloads))))
+    for index, (lineno, payload) in enumerate(payloads, start=1):
+        name = f"qr-{index:0{width}d}.{fmt}"
+        out_path = os.path.join(out_dir, name)
+        try:
+            version, resolved, size = generate_qr(
+                payload, out_path, box_size, border, error_correction, fmt,
+                logo_path=logo_path, logo_size_pct=logo_size_pct)
+        except ValueError as exc:
+            print(f"error: line {lineno}: {exc}", file=sys.stderr)
+            return 1
+        except OSError as exc:
+            print(f"error: cannot write {out_path!r}: {exc.strerror or exc}",
+                  file=sys.stderr)
+            return 1
+        print(f"QR code written to {resolved} "
+              f"(version {version}, {size}, {fmt.upper()}, "
+              f"error correction {error_correction})")
+    noun = "QR code" if len(payloads) == 1 else "QR codes"
+    print(f"# {len(payloads)} {noun} written to {out_dir}", file=sys.stderr)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    has_source = (args.text is not None or args.url is not None
+                  or args.wifi is not None)
+    if args.batch is not None:
+        if has_source:
+            print("error: --batch cannot be combined with "
+                  "--text/--url/--wifi", file=sys.stderr)
+            return 2
+        if args.out is not None:
+            print("error: --batch writes into a directory; use --out-dir "
+                  "instead of --out", file=sys.stderr)
+            return 2
+    elif not has_source:
+        print("error: one of --text, --url, --wifi or --batch is required",
+              file=sys.stderr)
+        return 2
     error_correction, raised = resolve_error_correction(
         args.error_correction, args.logo is not None)
     if raised:
         print("note: logo overlay covers part of the code — error "
               "correction raised to H so it still scans", file=sys.stderr)
+    if args.batch is not None:
+        return run_batch(args.batch, args.out_dir, args.box_size,
+                         args.border, error_correction, args.format,
+                         logo_path=args.logo,
+                         logo_size_pct=args.logo_size)
     try:
         payload = resolve_payload(args)
         version, out_path, size = generate_qr(
-            payload, args.out, args.box_size, args.border,
+            payload, args.out or "qr.png", args.box_size, args.border,
             error_correction, args.format,
             logo_path=args.logo, logo_size_pct=args.logo_size,
         )
@@ -345,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except OSError as exc:
-        print(f"error: cannot write {args.out!r}: {exc.strerror or exc}", file=sys.stderr)
+        print(f"error: cannot write {args.out or 'qr.png'!r}: {exc.strerror or exc}", file=sys.stderr)
         return 1
 
     print(f"QR code written to {out_path} "

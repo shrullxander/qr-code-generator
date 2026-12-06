@@ -30,6 +30,12 @@ python qr_generator.py --wifi "Coffee Shop" --auth nopass --out wifi-open.png
 # SVG output — scalable vector, ideal for print (use --svg as shorthand)
 python qr_generator.py --url https://example.com --format svg --out site.svg
 python qr_generator.py --text "Hello, world!" --svg --out hello.svg
+
+# Batch mode — one QR code per line of a text file, into qr-batch/
+printf 'Table 1\nTable 2\nTable 3\n' > tables.txt
+python qr_generator.py --batch tables.txt
+# -> qr-batch/qr-001.png, qr-002.png, qr-003.png
+python qr_generator.py --batch tables.txt --format svg --out-dir codes/
 ```
 
 > If the `--out` name ends in `.png` but you asked for SVG (or vice versa),
@@ -52,10 +58,14 @@ python qr_generator.py --text "Hello, world!" --svg --out hello.svg
 | `--border MODULES` | Quiet-zone width in modules | `4` |
 | `--error-correction, --ec {L,M,Q,H}` | Error correction level (L ~7%, M ~15%, Q ~25%, H ~30%); lowercase accepted | `M` |
 | `--logo FILE` | Image file to overlay at the centre of the code (PNG only) | — |
-| `--logo-size PCT` | Logo size as a percentage of the code's side (5–30) | `20` |
+| `--logo-size PCT` | Logo size as a percentage of the code's side (5–30; validated even without `--logo`) | `20` |
+| `--batch FILE` | Batch mode: one QR code per payload line of FILE (blank lines and `#`-comments skipped) into `--out-dir` | — |
+| `--out-dir DIR` | Output directory for `--batch` mode (created if needed) | `qr-batch` |
 | `--version` | Print version and exit | — |
 
-Exactly one of `--text`, `--url`, or `--wifi` is required.
+Exactly one of `--text`, `--url`, `--wifi`, or `--batch` is required.
+`--batch` cannot be combined with `--text`/`--url`/`--wifi` or with
+`--out` (use `--out-dir` instead).
 
 ### Examples
 
@@ -78,6 +88,13 @@ python qr_generator.py --url https://example.com --logo logo.png --out branded.p
 
 # Smaller logo (15% of the code's side)
 python qr_generator.py --url https://example.com --logo logo.png --logo-size 15 --out branded.png
+
+# Batch: one code per line, named qr-001.png, qr-002.png, ...
+# (blank lines and lines starting with # are skipped; a line that is
+# too large stops the batch with its line number — codes written
+# before the failure stay on disk)
+printf '# table codes\nTable 1\nTable 2\n' > tables.txt
+python qr_generator.py --batch tables.txt --out-dir codes/
 ```
 
 ## Honest limits

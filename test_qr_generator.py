@@ -242,6 +242,105 @@ class LogoTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("PNG output only", err)
 
+    def test_logo_size_validated_without_logo(self):
+        # Regression: --logo-size outside 5-30 used to be checked only
+        # inside apply_logo(), so without --logo an out-of-range value
+        # was silently accepted and the code was written anyway.
+        for bad_pct in (4, 31, 0, 100):
+            code, _, err = run_cli(
+                "--text", "hello", "--logo-size", str(bad_pct),
+                "--out", str(self.dir / "x.png"))
+            self.assertEqual(code, 1, msg=err)
+            self.assertIn("--logo-size must be between 5 and 30", err)
+        # In-range values still work with no logo.
+        code, _, err = run_cli(
+            "--text", "hello", "--logo-size", "30",
+            "--out", str(self.dir / "ok.png"))
+        self.assertEqual(code, 0, msg=err)
+
+
+class TestBatchMode(unittest.TestCase):
+    """--batch FILE (v1.4.0): one QR code per payload line."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write_batch(self, content, name="payloads.txt"):
+        path = self.dir / name
+        path.write_text(content, encoding="utf-8")
+        return str(path)
+
+    def test_batch_writes_one_file_per_line(self):
+        batch = self._write_batch("hello\nhttps://example.com\nTable 12\n")
+        out_dir = str(self.dir / "codes")
+        code, out, err = run_cli("--batch", batch, "--out-dir", out_dir)
+        self.assertEqual(code, 0, msg=err)
+        files = sorted(Path(out_dir).glob("*.png"))
+        self.assertEqual([f.name for f in files],
+                         ["qr-001.png", "qr-002.png", "qr-003.png"])
+        for f in files:
+            with Image.open(f) as img:
+                img.verify()  # each file is a real PNG
+        self.assertIn("3 QR codes written to", err)
+        # Different payloads -> different codes.
+        sizes = {f.stat().st_size for f in files}
+        self.assertGreater(len(sizes), 1)
+
+    def test_batch_skips_blanks_and_comments(self):
+        batch = self._write_batch(
+            "# menu links\n\nhello\n   \n# another comment\nworld\n")
+        out_dir = str(self.dir / "codes")
+        code, _, err = run_cli("--batch", batch, "--out-dir", out_dir)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(len(list(Path(out_dir).glob("*.png"))), 2)
+
+    def test_batch_svg_format(self):
+        batch = self._write_batch("hello\nworld\n")
+        out_dir = str(self.dir / "codes")
+        code, _, err = run_cli("--batch", batch, "--format", "svg",
+                               "--out-dir", out_dir)
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(
+            sorted(p.name for p in Path(out_dir).glob("*.svg")),
+            ["qr-001.svg", "qr-002.svg"])
+
+    def test_batch_missing_file(self):
+        code, _, err = run_cli("--batch", str(self.dir / "nope.txt"),
+                               "--out-dir", str(self.dir / "codes"))
+        self.assertEqual(code, 1)
+        self.assertIn("batch file not found", err)
+
+    def test_batch_no_payloads(self):
+        batch = self._write_batch("# only a comment\n\n   \n")
+        code, _, err = run_cli("--batch", batch,
+                               "--out-dir", str(self.dir / "codes"))
+        self.assertEqual(code, 1)
+        self.assertIn("contains no payloads", err)
+
+    def test_batch_conflicts_with_text_and_out(self):
+        batch = self._write_batch("hello\n")
+        code, _, err = run_cli("--batch", batch, "--text", "hello")
+        self.assertEqual(code, 2)
+        self.assertIn("cannot be combined", err)
+        code, _, err = run_cli("--batch", batch, "--out",
+                               str(self.dir / "x.png"))
+        self.assertEqual(code, 2)
+        self.assertIn("--out-dir", err)
+
+    def test_batch_oversize_line_names_its_line(self):
+        batch = self._write_batch("hello\n" + "x" * 5000 + "\nworld\n")
+        out_dir = str(self.dir / "codes")
+        code, _, err = run_cli("--batch", batch, "--out-dir", out_dir)
+        self.assertEqual(code, 1)
+        self.assertIn("line 2", err)
+        # The first code was written before the failure; the rest not.
+        self.assertTrue((Path(out_dir) / "qr-001.png").exists())
+        self.assertFalse((Path(out_dir) / "qr-003.png").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
