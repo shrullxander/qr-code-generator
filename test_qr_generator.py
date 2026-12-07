@@ -342,5 +342,71 @@ class TestBatchMode(unittest.TestCase):
         self.assertFalse((Path(out_dir) / "qr-003.png").exists())
 
 
+class TestCustomColors(unittest.TestCase):
+    """--fill-color / --back-color (v1.5.0)."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+
+    def test_validate_color_accepts_hex_and_names(self):
+        self.assertEqual(qg.validate_color("#1a2b3c", "--fill-color"),
+                         "#1a2b3c")
+        self.assertEqual(qg.validate_color("#abc", "--fill-color"), "#abc")
+        self.assertEqual(qg.validate_color("red", "--fill-color"), "red")
+        self.assertEqual(qg.validate_color("black", "--fill-color"), "black")
+
+    def test_validate_color_rejects_garbage(self):
+        for bad in ("notacolor", "#12", "#12345g", "123456", ""):
+            with self.assertRaisesRegex(ValueError, "must be a hex colour"):
+                qg.validate_color(bad, "--fill-color")
+
+    def test_png_uses_custom_colors(self):
+        out = str(self.dir / "navy.png")
+        qg.generate_qr("https://example.com", out, 10, 4, "M", "png",
+                       fill_color="#1a2b3c", back_color="#f5f0e6")
+        img = Image.open(out).convert("RGB")
+        # Top-left finder pattern's outer module is dark -> fill colour.
+        self.assertEqual(img.getpixel((45, 45)), (26, 43, 60))
+        # Quiet zone corner -> back colour.
+        self.assertEqual(img.getpixel((2, 2)), (245, 240, 230))
+
+    def test_svg_carries_custom_colors(self):
+        out = str(self.dir / "navy.svg")
+        qg.generate_qr("https://example.com", out, 10, 4, "M", "svg",
+                       fill_color="#1a2b3c", back_color="#f5f0e6")
+        text = Path(out).read_text(encoding="utf-8").lower()
+        self.assertIn("#1a2b3c", text)
+        self.assertIn("#f5f0e6", text)
+
+    def test_cli_bad_color_is_clean_error(self):
+        out = str(self.dir / "x.png")
+        code, _, err = run_cli("--text", "hi", "--fill-color", "nope",
+                               "--out", out)
+        self.assertEqual(code, 1)
+        self.assertIn("--fill-color must be a hex colour", err)
+        self.assertFalse(Path(out).exists())
+
+    def test_cli_colors_end_to_end(self):
+        out = str(self.dir / "brand.png")
+        code, stdout, _ = run_cli("--text", "hi",
+                                  "--fill-color", "#112233",
+                                  "--back-color", "#ffeecc",
+                                  "--out", out)
+        self.assertEqual(code, 0)
+        self.assertIn("QR code written", stdout)
+        img = Image.open(out).convert("RGB")
+        self.assertEqual(img.getpixel((45, 45)), (17, 34, 51))
+        self.assertEqual(img.getpixel((2, 2)), (255, 238, 204))
+
+
+class TestOutDirRejected(unittest.TestCase):
+    """--out-dir without --batch used to be silently ignored (v1.5.0 fix)."""
+
+    def test_out_dir_rejected_for_single_code(self):
+        code, _, err = run_cli("--text", "hi", "--out-dir", "codes")
+        self.assertEqual(code, 2)
+        self.assertIn("--out-dir only applies with --batch", err)
+
+
 if __name__ == "__main__":
     unittest.main()

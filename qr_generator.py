@@ -10,6 +10,7 @@ Usage:
     python qr_generator.py --text "Hello, world!" --ec h --out hello.png  # --ec, lowercase ok
     python qr_generator.py --text "Hello, world!" --logo logo.png --out branded.png
     python qr_generator.py --url https://example.com --logo logo.png --logo-size 25 --out site.png
+    python qr_generator.py --text "Hello, world!" --fill-color "#1a2b3c" --back-color "#f5f0e6" --out navy.png
     python qr_generator.py --batch payloads.txt --out-dir codes/
     python qr_generator.py --batch payloads.txt --format svg --out-dir codes/
 
@@ -20,15 +21,16 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 
 import qrcode
-from PIL import Image
+from PIL import Image, ImageColor
 from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, ERROR_CORRECT_Q
 from qrcode.exceptions import DataOverflowError
 from qrcode.image.svg import SvgImage
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 ERROR_CORRECTION_LEVELS = {
     "L": ERROR_CORRECT_L,  # ~7% of codewords can be restored
@@ -38,6 +40,32 @@ ERROR_CORRECTION_LEVELS = {
 }
 
 AUTH_TYPES = ("WPA", "WEP", "NOPASS")
+
+# A colour is a hex value (#RGB or #RRGGBB) or a colour name Pillow
+# knows ("red", "darkblue", ...). Names are validated through
+# Pillow so a typo fails here with a clear message instead of
+# surfacing as a Pillow error (PNG) or silently landing verbatim in
+# the file (SVG, which never validates colour strings itself).
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+
+
+def validate_color(value: str, flag: str) -> str:
+    """Check *value* is a usable QR colour; return it unchanged.
+
+    Raises ValueError with a plain-language message for anything that
+    is neither a hex colour nor a colour name Pillow recognises.
+    """
+    if _HEX_COLOR_RE.match(value):
+        return value
+    try:
+        ImageColor.getrgb(value)
+    except ValueError:
+        raise ValueError(
+            f"{flag} must be a hex colour like #1a2b3c (or #abc) or a "
+            f"colour name like 'red' (got {value!r})"
+        ) from None
+    return value
+
 
 # WPA passphrases are 8-63 ASCII characters. A WEP key is 5 or 13 ASCII
 # characters, or 10 or 26 hex digits (the 64-bit / 128-bit key forms).
@@ -147,9 +175,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "write one QR code per line into --out-dir; "
                              "cannot be combined with --text/--url/--wifi "
                              "or --out")
-    parser.add_argument("--out-dir", metavar="DIR", default="qr-batch",
+    parser.add_argument("--out-dir", metavar="DIR", default=None,
                         help="output directory for --batch mode "
-                             "(default: qr-batch)")
+                             "(default: qr-batch); only applies with --batch")
 
     parser.add_argument("--password", metavar="PASSWORD", default=None,
                         help="WiFi password (required with --wifi unless --auth nopass)")
@@ -184,6 +212,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help="logo size as a percentage of the QR code's side "
                              "(5-30, default: 20; larger logos can make the "
                              "code unscannable)")
+    parser.add_argument("--fill-color", metavar="COLOR", default="black",
+                        help="colour of the dark modules: a hex colour like "
+                             "#1a2b3c (or #abc) or a colour name like 'red' "
+                             "(default: black)")
+    parser.add_argument("--back-color", metavar="COLOR", default="white",
+                        help="background (quiet-zone) colour: a hex colour "
+                             "or a colour name (default: white)")
     return parser
 
 
@@ -275,16 +310,23 @@ def apply_logo(img: Image.Image, logo_path: str,
 def generate_qr(payload: str, out_path: str, box_size: int, border: int,
                 error_correction: str, fmt: str = "png",
                 logo_path: str | None = None,
-                logo_size_pct: int = 20) -> tuple[int, str, str]:
+                logo_size_pct: int = 20,
+                fill_color: str = "black",
+                back_color: str = "white") -> tuple[int, str, str]:
     """Render *payload* as a QR code in PNG or SVG format.
 
     Returns ``(version, resolved_output_path, size_description)`` where the
     size is ``"<px>x<px> px"`` for PNG and ``"<n>x<n> modules"`` for SVG.
+    ``fill_color``/``back_color`` are a hex colour (``#RGB``/``#RRGGBB``)
+    or a colour name Pillow knows; both are validated here so a bad
+    colour fails before any file is written.
     """
     if box_size < 1:
         raise ValueError("--box-size/--size must be at least 1")
     if border < 0:
         raise ValueError("--border must be 0 or greater")
+    validate_color(fill_color, "--fill-color")
+    validate_color(back_color, "--back-color")
     if not 5 <= logo_size_pct <= 30:
         # Validated here, not only inside apply_logo(): without a logo
         # the check never ran, so `--logo-size 31` on its own was
@@ -335,13 +377,13 @@ def generate_qr(payload: str, out_path: str, box_size: int, border: int,
         # Vector output: one <rect> per dark module, scalable to any size.
         # SvgImage ignores box_size (each module is 1 unit); --box-size
         # therefore only affects PNG.
-        img = qr.make_image(fill_color="black", back_color="white",
+        img = qr.make_image(fill_color=fill_color, back_color=back_color,
                             image_factory=SvgImage)
         img.save(out_path)
         side = qr.modules_count + 2 * border
         return qr.version, out_path, f"{side}x{side} modules"
 
-    img = qr.make_image(fill_color="black", back_color="white")
+    img = qr.make_image(fill_color=fill_color, back_color=back_color)
     if logo_path is not None:
         img = apply_logo(img, logo_path, logo_size_pct)
     img.save(out_path)
@@ -351,7 +393,9 @@ def generate_qr(payload: str, out_path: str, box_size: int, border: int,
 def run_batch(batch_path: str, out_dir: str, box_size: int, border: int,
               error_correction: str, fmt: str = "png",
               logo_path: str | None = None,
-              logo_size_pct: int = 20) -> int:
+              logo_size_pct: int = 20,
+              fill_color: str = "black",
+              back_color: str = "white") -> int:
     """Batch mode: one QR code per payload line in *batch_path*.
 
     Blank lines and lines starting with ``#`` (comments) are skipped;
@@ -403,7 +447,8 @@ def run_batch(batch_path: str, out_dir: str, box_size: int, border: int,
         try:
             version, resolved, size = generate_qr(
                 payload, out_path, box_size, border, error_correction, fmt,
-                logo_path=logo_path, logo_size_pct=logo_size_pct)
+                logo_path=logo_path, logo_size_pct=logo_size_pct,
+                fill_color=fill_color, back_color=back_color)
         except ValueError as exc:
             print(f"error: line {lineno}: {exc}", file=sys.stderr)
             return 1
@@ -441,17 +486,34 @@ def main(argv: list[str] | None = None) -> int:
     if raised:
         print("note: logo overlay covers part of the code — error "
               "correction raised to H so it still scans", file=sys.stderr)
+    try:
+        validate_color(args.fill_color, "--fill-color")
+        validate_color(args.back_color, "--back-color")
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     if args.batch is not None:
-        return run_batch(args.batch, args.out_dir, args.box_size,
+        return run_batch(args.batch, args.out_dir or "qr-batch",
+                         args.box_size,
                          args.border, error_correction, args.format,
                          logo_path=args.logo,
-                         logo_size_pct=args.logo_size)
+                         logo_size_pct=args.logo_size,
+                         fill_color=args.fill_color,
+                         back_color=args.back_color)
+    if args.out_dir is not None:
+        # --out-dir only applies to --batch; it used to be silently
+        # ignored for a single code, so a typo'd --out-dir looked like
+        # it did something while the file landed in the default place.
+        print("error: --out-dir only applies with --batch; a single QR "
+              "code goes to --out", file=sys.stderr)
+        return 2
     try:
         payload = resolve_payload(args)
         version, out_path, size = generate_qr(
             payload, args.out or "qr.png", args.box_size, args.border,
             error_correction, args.format,
             logo_path=args.logo, logo_size_pct=args.logo_size,
+            fill_color=args.fill_color, back_color=args.back_color,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)

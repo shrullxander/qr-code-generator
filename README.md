@@ -36,6 +36,10 @@ printf 'Table 1\nTable 2\nTable 3\n' > tables.txt
 python qr_generator.py --batch tables.txt
 # -> qr-batch/qr-001.png, qr-002.png, qr-003.png
 python qr_generator.py --batch tables.txt --format svg --out-dir codes/
+
+# Custom colours — a hex colour (#RGB or #RRGGBB) or a colour name,
+# for the dark modules and the background (PNG and SVG)
+python qr_generator.py --text "Hello, world!" --fill-color "#1a2b3c" --back-color "#f5f0e6" --out navy.png
 ```
 
 > If the `--out` name ends in `.png` but you asked for SVG (or vice versa),
@@ -59,6 +63,8 @@ python qr_generator.py --batch tables.txt --format svg --out-dir codes/
 | `--error-correction, --ec {L,M,Q,H}` | Error correction level (L ~7%, M ~15%, Q ~25%, H ~30%); lowercase accepted | `M` |
 | `--logo FILE` | Image file to overlay at the centre of the code (PNG only) | — |
 | `--logo-size PCT` | Logo size as a percentage of the code's side (5–30; validated even without `--logo`) | `20` |
+| `--fill-color COLOR` | Colour of the dark modules: a hex colour like `#1a2b3c` (or `#abc`) or a colour name like `red` | `black` |
+| `--back-color COLOR` | Background (quiet-zone) colour: a hex colour or a colour name | `white` |
 | `--batch FILE` | Batch mode: one QR code per payload line of FILE (blank lines and `#`-comments skipped) into `--out-dir` | — |
 | `--out-dir DIR` | Output directory for `--batch` mode (created if needed) | `qr-batch` |
 | `--version` | Print version and exit | — |
