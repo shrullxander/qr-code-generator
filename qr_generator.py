@@ -5,6 +5,7 @@ Usage:
     python qr_generator.py --text "Hello, world!" --out hello.png
     python qr_generator.py --url https://example.com --out site.png
     python qr_generator.py --wifi "My Network" --password "s3cr3t!" --auth WPA --out wifi.png
+    python qr_generator.py --email hello@example.com --email-subject "Hi" --email-body "Hello!" --out mail.png
     python qr_generator.py --text "Hello, world!" --format svg --out hello.svg
     python qr_generator.py --url https://example.com --error-correction H --out sturdy.png
     python qr_generator.py --text "Hello, world!" --ec h --out hello.png  # --ec, lowercase ok
@@ -23,6 +24,7 @@ import argparse
 import os
 import re
 import sys
+from urllib.parse import quote
 
 import qrcode
 from PIL import Image, ImageColor
@@ -30,7 +32,7 @@ from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, 
 from qrcode.exceptions import DataOverflowError
 from qrcode.image.svg import SvgImage
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 ERROR_CORRECTION_LEVELS = {
     "L": ERROR_CORRECT_L,  # ~7% of codewords can be restored
@@ -150,6 +152,43 @@ def build_wifi_payload(ssid: str, password: str | None, auth: str) -> str:
     )
 
 
+def build_mailto_payload(address: str, subject: str | None = None,
+                         body: str | None = None) -> str:
+    """Build a ``mailto:`` payload for an email QR code.
+
+    The address must look like an email address (one ``@``, non-empty
+    local and domain parts, a dot in the domain, no whitespace). The
+    subject and body are percent-encoded so ``&``, ``?``, spaces and
+    newlines survive as literal text instead of breaking the query
+    string.
+    """
+    address = address.strip()
+    if not address:
+        raise ValueError("--email must not be empty")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in address):
+        raise ValueError("--email must not contain control characters")
+    local, sep, domain = address.partition("@")
+    if not sep or not local or not domain or "@" in domain:
+        raise ValueError(
+            f"--email must be a valid email address (got {address!r}); "
+            "expected something like name@example.com"
+        )
+    if any(ch.isspace() for ch in address) or "." not in domain:
+        raise ValueError(
+            f"--email must be a valid email address (got {address!r}); "
+            "expected something like name@example.com"
+        )
+    payload = f"mailto:{address}"
+    params = []
+    if subject:
+        params.append(f"subject={quote(subject, safe='')}")
+    if body:
+        params.append(f"body={quote(body, safe='')}")
+    if params:
+        payload += "?" + "&".join(params)
+    return payload
+
+
 def normalise_url(url: str) -> str:
     """Ensure a URL carries a scheme so scanners open it as a web link."""
     if "://" not in url:
@@ -161,7 +200,7 @@ def normalise_url(url: str) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="qr_generator.py",
-        description="Generate a QR code PNG or SVG from text, a URL, or WiFi credentials.",
+        description="Generate a QR code PNG or SVG from text, a URL, WiFi credentials, or an email address.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
@@ -169,11 +208,13 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--text", metavar="TEXT", help="plain text to encode")
     source.add_argument("--url", metavar="URL", help="URL to encode")
     source.add_argument("--wifi", metavar="SSID", help="WiFi network name (SSID) to encode")
+    source.add_argument("--email", metavar="ADDRESS",
+                        help="email address to encode as a mailto: link")
     parser.add_argument("--batch", metavar="FILE", default=None,
                         help="batch mode: read one payload per line from "
                              "FILE (blank lines and #-comments skipped) and "
                              "write one QR code per line into --out-dir; "
-                             "cannot be combined with --text/--url/--wifi "
+                             "cannot be combined with --text/--url/--wifi/--email "
                              "or --out")
     parser.add_argument("--out-dir", metavar="DIR", default=None,
                         help="output directory for --batch mode "
@@ -181,9 +222,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--password", metavar="PASSWORD", default=None,
                         help="WiFi password (required with --wifi unless --auth nopass)")
-    parser.add_argument("--auth", metavar="TYPE", default="WPA", type=str.upper,
+    parser.add_argument("--auth", metavar="TYPE", default=None, type=str.upper,
                         choices=AUTH_TYPES,
                         help="WiFi security type: WPA, WEP or nopass (default: WPA)")
+    parser.add_argument("--email-subject", metavar="SUBJECT", default=None,
+                        help="subject line for --email (percent-encoded into "
+                             "the mailto: link)")
+    parser.add_argument("--email-body", metavar="BODY", default=None,
+                        help="body text for --email (percent-encoded into "
+                             "the mailto: link)")
     parser.add_argument("--out", metavar="PATH", default=None,
                         help="output path (default: qr.png; extension is adjusted to "
                              "match --format when it does not already); "
@@ -231,8 +278,11 @@ def resolve_payload(args: argparse.Namespace) -> str:
         if not args.url.strip():
             raise ValueError("--url must not be empty")
         return normalise_url(args.url.strip())
+    if args.email is not None:
+        return build_mailto_payload(args.email, args.email_subject,
+                                    args.email_body)
     # --wifi
-    return build_wifi_payload(args.wifi, args.password, args.auth)
+    return build_wifi_payload(args.wifi, args.password, args.auth or "WPA")
 
 
 def resolve_output_path(out_path: str, fmt: str) -> str:
@@ -467,18 +517,30 @@ def run_batch(batch_path: str, out_dir: str, box_size: int, border: int,
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     has_source = (args.text is not None or args.url is not None
-                  or args.wifi is not None)
+                  or args.wifi is not None or args.email is not None)
     if args.batch is not None:
         if has_source:
             print("error: --batch cannot be combined with "
-                  "--text/--url/--wifi", file=sys.stderr)
+                  "--text/--url/--wifi/--email", file=sys.stderr)
             return 2
         if args.out is not None:
             print("error: --batch writes into a directory; use --out-dir "
                   "instead of --out", file=sys.stderr)
             return 2
     elif not has_source:
-        print("error: one of --text, --url, --wifi or --batch is required",
+        print("error: one of --text, --url, --wifi, --email or --batch is required",
+              file=sys.stderr)
+        return 2
+    if args.wifi is None and (args.password is not None or args.auth is not None):
+        # --password/--auth only apply with --wifi; they used to be
+        # silently ignored otherwise, so a typo'd --password looked
+        # like it did something while the code encoded something else.
+        print("error: --password/--auth only apply with --wifi",
+              file=sys.stderr)
+        return 2
+    if args.email is None and (args.email_subject is not None
+                               or args.email_body is not None):
+        print("error: --email-subject/--email-body only apply with --email",
               file=sys.stderr)
         return 2
     error_correction, raised = resolve_error_correction(

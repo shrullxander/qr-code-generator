@@ -408,5 +408,109 @@ class TestOutDirRejected(unittest.TestCase):
         self.assertIn("--out-dir only applies with --batch", err)
 
 
+class TestEmailPayload(unittest.TestCase):
+    """--email ADDRESS [--email-subject S] [--email-body B] (v1.6.0)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_bare_address(self):
+        self.assertEqual(
+            qg.build_mailto_payload("hello@example.com"),
+            "mailto:hello@example.com")
+
+    def test_subject_and_body_encoded(self):
+        self.assertEqual(
+            qg.build_mailto_payload("hello@example.com",
+                                    subject="Hi there",
+                                    body="Hello & welcome?"),
+            "mailto:hello@example.com?subject=Hi%20there"
+            "&body=Hello%20%26%20welcome%3F")
+
+    def test_body_only(self):
+        self.assertEqual(
+            qg.build_mailto_payload("a@b.co", body="line1\nline2"),
+            "mailto:a@b.co?body=line1%0Aline2")
+
+    def test_address_validation(self):
+        for bad in ("", "   ", "no-at-sign", "@example.com",
+                    "user@", "user@exam ple.com", "a@b@c.com",
+                    "user@localhost", "user@exam\nple.com"):
+            with self.assertRaisesRegex(ValueError, "valid email address|must not be empty|control characters",
+                                       msg=bad):
+                qg.build_mailto_payload(bad)
+
+    def test_cli_email_end_to_end(self):
+        out = str(self.dir / "mail.png")
+        code, stdout, err = run_cli(
+            "--email", "hello@example.com",
+            "--email-subject", "Say hi",
+            "--email-body", "Hello!",
+            "--out", out)
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("QR code written", stdout)
+        with Image.open(out) as img:
+            img.verify()
+
+    def test_cli_email_rejects_bad_address(self):
+        code, _, err = run_cli("--email", "not-an-email",
+                               "--out", str(self.dir / "x.png"))
+        self.assertEqual(code, 1)
+        self.assertIn("valid email address", err)
+        self.assertFalse((self.dir / "x.png").exists())
+
+    def test_cli_subject_body_need_email(self):
+        for extra in (["--email-subject", "Hi"], ["--email-body", "Hi"]):
+            code, _, err = run_cli("--text", "hi", *extra,
+                                   "--out", str(self.dir / "x.png"))
+            self.assertEqual(code, 2, msg=err)
+            self.assertIn("only apply with --email", err)
+
+    def test_cli_email_conflicts_with_text(self):
+        code, _, err = run_cli("--email", "a@b.co", "--text", "hi",
+                               "--out", str(self.dir / "x.png"))
+        self.assertEqual(code, 2)
+        self.assertIn("not allowed with", err)
+
+
+class TestStrayWifiFlags(unittest.TestCase):
+    """--password/--auth without --wifi used to be silently ignored (v1.6.0 fix)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_password_without_wifi_rejected(self):
+        code, _, err = run_cli("--text", "hi", "--password", "s3cr3t!!",
+                               "--out", str(self.dir / "x.png"))
+        self.assertEqual(code, 2)
+        self.assertIn("--password/--auth only apply with --wifi", err)
+
+    def test_auth_without_wifi_rejected(self):
+        code, _, err = run_cli("--url", "https://example.com",
+                               "--auth", "WEP",
+                               "--out", str(self.dir / "x.png"))
+        self.assertEqual(code, 2)
+        self.assertIn("--password/--auth only apply with --wifi", err)
+
+    def test_wifi_without_auth_still_defaults_to_wpa(self):
+        # --auth's default moved to None so a stray --auth can be
+        # detected; a plain --wifi run must still default to WPA.
+        out = str(self.dir / "wifi.png")
+        code, stdout, err = run_cli(
+            "--wifi", "MyNet", "--password", "s3cr3t!!", "--out", out)
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("QR code written", stdout)
+        with Image.open(out) as img:
+            img.verify()
+
+
 if __name__ == "__main__":
     unittest.main()

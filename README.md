@@ -1,8 +1,8 @@
 # qr-code-generator
 
 A small, dependency-light command-line tool that generates a QR code **PNG
-or SVG** from plain text, a URL, or WiFi credentials. Offline, no accounts,
-no keys.
+or SVG** from plain text, a URL, WiFi credentials, or an email address.
+Offline, no accounts, no keys.
 
 ## Install
 
@@ -26,6 +26,10 @@ python qr_generator.py --wifi "My Network" --password "s3cr3t!" --auth WPA --out
 
 # Open network (no password)
 python qr_generator.py --wifi "Coffee Shop" --auth nopass --out wifi-open.png
+
+# Email — scanning the code opens a pre-addressed compose window
+python qr_generator.py --email hello@example.com --out mail.png
+python qr_generator.py --email hello@example.com --email-subject "Say hi" --email-body "Hello!" --out mail.png
 
 # SVG output — scalable vector, ideal for print (use --svg as shorthand)
 python qr_generator.py --url https://example.com --format svg --out site.svg
@@ -55,6 +59,9 @@ python qr_generator.py --text "Hello, world!" --fill-color "#1a2b3c" --back-colo
 | `--wifi SSID` | WiFi network name (SSID) to encode | — |
 | `--password PASSWORD` | WiFi password (required unless `--auth nopass`) | — |
 | `--auth {WPA,WEP,nopass}` | WiFi security type | `WPA` |
+| `--email ADDRESS` | Email address to encode as a `mailto:` link | — |
+| `--email-subject SUBJECT` | Subject line for `--email` (percent-encoded into the link) | — |
+| `--email-body BODY` | Body text for `--email` (percent-encoded into the link) | — |
 | `--out PATH` | Output path (extension adjusted to match `--format`) | `qr.png` |
 | `--format {png,svg}` | Output format: `png` (raster) or `svg` (vector) | `png` |
 | `--svg` | Shorthand for `--format svg` | — |
@@ -69,9 +76,12 @@ python qr_generator.py --text "Hello, world!" --fill-color "#1a2b3c" --back-colo
 | `--out-dir DIR` | Output directory for `--batch` mode (created if needed) | `qr-batch` |
 | `--version` | Print version and exit | — |
 
-Exactly one of `--text`, `--url`, `--wifi`, or `--batch` is required.
-`--batch` cannot be combined with `--text`/`--url`/`--wifi` or with
-`--out` (use `--out-dir` instead).
+Exactly one of `--text`, `--url`, `--wifi`, `--email`, or `--batch` is required.
+`--batch` cannot be combined with `--text`/`--url`/`--wifi`/`--email` or with
+`--out` (use `--out-dir` instead). `--password`/`--auth` only apply with
+`--wifi` and `--email-subject`/`--email-body` only with `--email` — passing
+them without their source flag is now an error instead of being silently
+ignored (v1.6.0).
 
 ### Examples
 
@@ -109,7 +119,9 @@ python qr_generator.py --batch tables.txt --out-dir codes/
 - **SVG output is one `<rect>` per dark module** (via `qrcode`'s
   `SvgImage`), black on white. `--box-size` has no effect on SVG —
   the vector scales freely, so size it in your layout instead.
-- **Black on white only.** No custom colors in the code itself. A centre
+- **Custom colours.** `--fill-color`/`--back-color` take a hex colour
+  (`#RGB`/`#RRGGBB`) or a colour name for the dark modules and the
+  background, in PNG and SVG. A centre
   logo is supported with `--logo FILE` (PNG output only): the logo is
   scaled to 5–30% of the code's side (default 20%), pasted over a white
   backing, and error correction is raised to H automatically unless
@@ -119,6 +131,11 @@ python qr_generator.py --batch tables.txt --out-dir codes/
 - **Data capacity is finite.** A QR code holds at most ~2,953 bytes of binary
   data (less at higher error-correction levels). Very long inputs fail with a
   clear error instead of producing a broken image.
+- **Email payloads follow the `mailto:` format.** The address is
+  validated (one `@`, non-empty local and domain parts, a dot in the
+  domain, no whitespace or control characters) and the subject/body are
+  percent-encoded, so `&`, `?`, spaces and newlines survive as literal
+  text instead of breaking the link.
 - **WiFi payloads follow the de-facto `WIFI:T:...;S:...;P:...;;` format.**
   It works on Android and iOS, but it is not an official standard, so a
   rare scanner app may not recognise it. Passwords are validated before
