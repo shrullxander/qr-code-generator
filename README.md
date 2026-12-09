@@ -31,6 +31,9 @@ python qr_generator.py --wifi "Coffee Shop" --auth nopass --out wifi-open.png
 python qr_generator.py --email hello@example.com --out mail.png
 python qr_generator.py --email hello@example.com --email-subject "Say hi" --email-body "Hello!" --out mail.png
 
+# vCard contact — scanning the code adds the contact to the phone
+python qr_generator.py --vcard "Ada Lovelace" --vcard-phone "+44 20 7946 0958" --vcard-email ada@example.com --vcard-org "Analytical Engines" --out ada.png
+
 # SVG output — scalable vector, ideal for print (use --svg as shorthand)
 python qr_generator.py --url https://example.com --format svg --out site.svg
 python qr_generator.py --text "Hello, world!" --svg --out hello.svg
@@ -62,6 +65,12 @@ python qr_generator.py --text "Hello, world!" --fill-color "#1a2b3c" --back-colo
 | `--email ADDRESS` | Email address to encode as a `mailto:` link | — |
 | `--email-subject SUBJECT` | Subject line for `--email` (percent-encoded into the link) | — |
 | `--email-body BODY` | Body text for `--email` (percent-encoded into the link) | — |
+| `--vcard NAME` | Contact name to encode as a vCard 3.0 contact card | — |
+| `--vcard-phone PHONE` | Phone number for `--vcard` (repeatable; one `TEL` line each) | — |
+| `--vcard-email EMAIL` | Email address for `--vcard` | — |
+| `--vcard-org ORG` | Organization / company for `--vcard` | — |
+| `--vcard-title TITLE` | Job title for `--vcard` | — |
+| `--vcard-url URL` | Website for `--vcard` (kept verbatim) | — |
 | `--out PATH` | Output path (extension adjusted to match `--format`) | `qr.png` |
 | `--format {png,svg}` | Output format: `png` (raster) or `svg` (vector) | `png` |
 | `--svg` | Shorthand for `--format svg` | — |
@@ -76,10 +85,11 @@ python qr_generator.py --text "Hello, world!" --fill-color "#1a2b3c" --back-colo
 | `--out-dir DIR` | Output directory for `--batch` mode (created if needed) | `qr-batch` |
 | `--version` | Print version and exit | — |
 
-Exactly one of `--text`, `--url`, `--wifi`, `--email`, or `--batch` is required.
-`--batch` cannot be combined with `--text`/`--url`/`--wifi`/`--email` or with
+Exactly one of `--text`, `--url`, `--wifi`, `--email`, `--vcard`, or `--batch` is required.
+`--batch` cannot be combined with `--text`/`--url`/`--wifi`/`--email`/`--vcard` or with
 `--out` (use `--out-dir` instead). `--password`/`--auth` only apply with
-`--wifi` and `--email-subject`/`--email-body` only with `--email` — passing
+`--wifi`, `--email-subject`/`--email-body` only with `--email`, and the
+`--vcard-*` fields only with `--vcard` — passing
 them without their source flag is now an error instead of being silently
 ignored (v1.6.0).
 
@@ -136,6 +146,15 @@ python qr_generator.py --batch tables.txt --out-dir codes/
   domain, no whitespace or control characters) and the subject/body are
   percent-encoded, so `&`, `?`, spaces and newlines survive as literal
   text instead of breaking the link.
+- **vCard payloads follow vCard 3.0.** `--vcard NAME` writes `N` (last
+  word as family name) and `FN`, plus `ORG`, `TITLE`, one `TEL;TYPE=CELL`
+  line per `--vcard-phone`, `EMAIL` and `URL` when given. Values are
+  vCard-escaped (`\`, newline, `;`, `,`); other control characters are
+  rejected, and the email gets the same validation as `--email`.
+- **A URL keeps any scheme it already has.** `tel:`, `mailto:`, `sms:`,
+  `magnet:` and other schemes that never take `//` are left alone
+  (they used to be mangled into `https://tel:...`); a bare host — or a
+  host:port like `example.com:8080` — still gets `https://` prepended.
 - **WiFi payloads follow the de-facto `WIFI:T:...;S:...;P:...;;` format.**
   It works on Android and iOS, but it is not an official standard, so a
   rare scanner app may not recognise it. Passwords are validated before

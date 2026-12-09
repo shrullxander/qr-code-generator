@@ -6,6 +6,7 @@ Usage:
     python qr_generator.py --url https://example.com --out site.png
     python qr_generator.py --wifi "My Network" --password "s3cr3t!" --auth WPA --out wifi.png
     python qr_generator.py --email hello@example.com --email-subject "Hi" --email-body "Hello!" --out mail.png
+    python qr_generator.py --vcard "Ada Lovelace" --vcard-phone "+44 20 7946 0958" --vcard-email ada@example.com --vcard-org "Analytical Engines" --out ada.png
     python qr_generator.py --text "Hello, world!" --format svg --out hello.svg
     python qr_generator.py --url https://example.com --error-correction H --out sturdy.png
     python qr_generator.py --text "Hello, world!" --ec h --out hello.png  # --ec, lowercase ok
@@ -32,7 +33,7 @@ from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, 
 from qrcode.exceptions import DataOverflowError
 from qrcode.image.svg import SvgImage
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 ERROR_CORRECTION_LEVELS = {
     "L": ERROR_CORRECT_L,  # ~7% of codewords can be restored
@@ -49,6 +50,16 @@ AUTH_TYPES = ("WPA", "WEP", "NOPASS")
 # surfacing as a Pillow error (PNG) or silently landing verbatim in
 # the file (SVG, which never validates colour strings itself).
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+
+# URI schemes that never take "//" after the colon: tel:+1, mailto:a@b,
+# sms:, magnet:?xt=..., geo:.., bitcoin:.., ... normalise_url() leaves
+# these alone instead of prepending https:// (see there for the
+# host:port rule that keeps example.com:8080 getting https://).
+_SCHEME_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$", re.DOTALL)
+_BARE_SCHEMES = frozenset({
+    "tel", "sms", "smsto", "mailto", "magnet", "bitcoin", "ethereum",
+    "geo", "facetime", "sip", "skype",
+})
 
 
 def validate_color(value: str, flag: str) -> str:
@@ -152,6 +163,33 @@ def build_wifi_payload(ssid: str, password: str | None, auth: str) -> str:
     )
 
 
+def _validate_email_address(address: str, flag: str = "--email") -> str:
+    """Check *address* looks like an email address; return it stripped.
+
+    One ``@``, non-empty local and domain parts, a dot in the domain,
+    no whitespace or control characters. Raises ValueError with a
+    plain-language message naming *flag*. Shared by --email and the
+    --vcard-email field so both reject the same bad addresses.
+    """
+    address = address.strip()
+    if not address:
+        raise ValueError(f"{flag} must not be empty")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in address):
+        raise ValueError(f"{flag} must not contain control characters")
+    local, sep, domain = address.partition("@")
+    if not sep or not local or not domain or "@" in domain:
+        raise ValueError(
+            f"{flag} must be a valid email address (got {address!r}); "
+            "expected something like name@example.com"
+        )
+    if any(ch.isspace() for ch in address) or "." not in domain:
+        raise ValueError(
+            f"{flag} must be a valid email address (got {address!r}); "
+            "expected something like name@example.com"
+        )
+    return address
+
+
 def build_mailto_payload(address: str, subject: str | None = None,
                          body: str | None = None) -> str:
     """Build a ``mailto:`` payload for an email QR code.
@@ -162,22 +200,7 @@ def build_mailto_payload(address: str, subject: str | None = None,
     newlines survive as literal text instead of breaking the query
     string.
     """
-    address = address.strip()
-    if not address:
-        raise ValueError("--email must not be empty")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in address):
-        raise ValueError("--email must not contain control characters")
-    local, sep, domain = address.partition("@")
-    if not sep or not local or not domain or "@" in domain:
-        raise ValueError(
-            f"--email must be a valid email address (got {address!r}); "
-            "expected something like name@example.com"
-        )
-    if any(ch.isspace() for ch in address) or "." not in domain:
-        raise ValueError(
-            f"--email must be a valid email address (got {address!r}); "
-            "expected something like name@example.com"
-        )
+    address = _validate_email_address(address)
     payload = f"mailto:{address}"
     params = []
     if subject:
@@ -189,18 +212,105 @@ def build_mailto_payload(address: str, subject: str | None = None,
     return payload
 
 
+def escape_vcard_value(value: str) -> str:
+    """Escape a vCard text value: backslash, newline, ';' and ','.
+
+    A newline becomes the two characters ``\\n`` (the vCard line-fold
+    escape), so a multi-line note stays one vCard line. Other control
+    characters have no vCard escape and are rejected by
+    build_vcard_payload, not silently dropped here.
+    """
+    return (
+        value.replace("\\", "\\\\")
+        .replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+    )
+
+
+def build_vcard_payload(name: str, phones: list[str] | None = None,
+                        email: str | None = None, org: str | None = None,
+                        title: str | None = None,
+                        url: str | None = None) -> str:
+    """Build a vCard 3.0 payload for a contact QR code.
+
+    Phones scan straight into the phone's contacts: ``N`` (structured
+    name, last word taken as the family name) and ``FN`` (the full name
+    as given) are always present; ORG, TITLE, one TEL line per phone,
+    EMAIL and URL are added only when given. Values are vCard-escaped
+    (``\\``, newline, ``;``, ``,``); any other control character in a
+    field is rejected, since the format has no escape for it. The
+    email, when given, must look like an email address (same check as
+    --email). The URL is kept verbatim — no ``https://`` is prepended,
+    since it is the contact's site, not a bare host.
+    """
+    name = name.strip()
+    if not name:
+        raise ValueError("--vcard name must not be empty")
+    fields: list[tuple[str, str | None]] = [
+        ("--vcard", name),
+        ("--vcard-org", org),
+        ("--vcard-title", title),
+        ("--vcard-url", url),
+    ]
+    fields += [("--vcard-phone", phone) for phone in phones or []]
+    for flag, value in fields:
+        if value is None:
+            continue
+        escaped = escape_vcard_value(value)
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in escaped):
+            raise ValueError(f"{flag} must not contain control characters")
+    parts = name.split()
+    if len(parts) >= 2:
+        structured = (f"{escape_vcard_value(parts[-1])};"
+                      f"{escape_vcard_value(' '.join(parts[:-1]))};;;")
+    else:
+        structured = f"{escape_vcard_value(name)};;;;"
+    lines = ["BEGIN:VCARD", "VERSION:3.0",
+             f"N:{structured}", f"FN:{escape_vcard_value(name)}"]
+    if org:
+        lines.append(f"ORG:{escape_vcard_value(org)}")
+    if title:
+        lines.append(f"TITLE:{escape_vcard_value(title)}")
+    for phone in phones or []:
+        lines.append(f"TEL;TYPE=CELL:{escape_vcard_value(phone)}")
+    if email:
+        lines.append(
+            f"EMAIL:{escape_vcard_value(_validate_email_address(email, '--vcard-email'))}")
+    if url:
+        lines.append(f"URL:{escape_vcard_value(url)}")
+    lines.append("END:VCARD")
+    return "\n".join(lines)
+
+
 def normalise_url(url: str) -> str:
-    """Ensure a URL carries a scheme so scanners open it as a web link."""
-    if "://" not in url:
-        print("note: no scheme in URL, assuming https://", file=sys.stderr)
-        return "https://" + url
-    return url
+    """Ensure a URL carries a scheme so scanners open it as a web link.
+
+    A URL that already has a scheme is left alone — including schemes
+    that never take ``//`` (``tel:``, ``mailto:``, ``sms:``, ``magnet:``,
+    ...), which the old ``"://"`` check mangled into
+    ``https://tel:...``. A host:port like ``example.com:8080`` or
+    ``localhost:8080`` is NOT a scheme (the part before ``:`` holds a
+    dot, or what follows it is just digits), so it still gets
+    ``https://`` prepended like any other bare host.
+    """
+    if "://" in url:
+        return url
+    match = _SCHEME_RE.match(url)
+    if match:
+        scheme, rest = match.group(1).lower(), match.group(2)
+        if scheme in _BARE_SCHEMES:
+            return url
+        if "." not in scheme and rest and not rest.isdigit():
+            return url
+    print("note: no scheme in URL, assuming https://", file=sys.stderr)
+    return "https://" + url
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="qr_generator.py",
-        description="Generate a QR code PNG or SVG from text, a URL, WiFi credentials, or an email address.",
+        description="Generate a QR code PNG or SVG from text, a URL, WiFi credentials, an email address, or a vCard contact.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
@@ -210,11 +320,16 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--wifi", metavar="SSID", help="WiFi network name (SSID) to encode")
     source.add_argument("--email", metavar="ADDRESS",
                         help="email address to encode as a mailto: link")
+    source.add_argument("--vcard", metavar="NAME",
+                        help="contact name to encode as a vCard (scans "
+                             "straight into the phone's contacts; add "
+                             "details with --vcard-phone/--vcard-email/ "
+                             "--vcard-org/--vcard-title/--vcard-url)")
     parser.add_argument("--batch", metavar="FILE", default=None,
                         help="batch mode: read one payload per line from "
                              "FILE (blank lines and #-comments skipped) and "
                              "write one QR code per line into --out-dir; "
-                             "cannot be combined with --text/--url/--wifi/--email "
+                             "cannot be combined with --text/--url/--wifi/--email/--vcard "
                              "or --out")
     parser.add_argument("--out-dir", metavar="DIR", default=None,
                         help="output directory for --batch mode "
@@ -231,6 +346,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--email-body", metavar="BODY", default=None,
                         help="body text for --email (percent-encoded into "
                              "the mailto: link)")
+    parser.add_argument("--vcard-phone", metavar="PHONE", default=None,
+                        action="append",
+                        help="phone number for --vcard (repeatable; one "
+                             "TEL line per number)")
+    parser.add_argument("--vcard-email", metavar="EMAIL", default=None,
+                        help="email address for --vcard")
+    parser.add_argument("--vcard-org", metavar="ORG", default=None,
+                        help="organization / company for --vcard")
+    parser.add_argument("--vcard-title", metavar="TITLE", default=None,
+                        help="job title for --vcard")
+    parser.add_argument("--vcard-url", metavar="URL", default=None,
+                        help="website for --vcard (kept verbatim)")
     parser.add_argument("--out", metavar="PATH", default=None,
                         help="output path (default: qr.png; extension is adjusted to "
                              "match --format when it does not already); "
@@ -281,6 +408,12 @@ def resolve_payload(args: argparse.Namespace) -> str:
     if args.email is not None:
         return build_mailto_payload(args.email, args.email_subject,
                                     args.email_body)
+    if args.vcard is not None:
+        return build_vcard_payload(args.vcard, phones=args.vcard_phone,
+                                   email=args.vcard_email,
+                                   org=args.vcard_org,
+                                   title=args.vcard_title,
+                                   url=args.vcard_url)
     # --wifi
     return build_wifi_payload(args.wifi, args.password, args.auth or "WPA")
 
@@ -517,18 +650,20 @@ def run_batch(batch_path: str, out_dir: str, box_size: int, border: int,
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     has_source = (args.text is not None or args.url is not None
-                  or args.wifi is not None or args.email is not None)
+                  or args.wifi is not None or args.email is not None
+                  or args.vcard is not None)
     if args.batch is not None:
         if has_source:
             print("error: --batch cannot be combined with "
-                  "--text/--url/--wifi/--email", file=sys.stderr)
+                  "--text/--url/--wifi/--email/--vcard", file=sys.stderr)
             return 2
         if args.out is not None:
             print("error: --batch writes into a directory; use --out-dir "
                   "instead of --out", file=sys.stderr)
             return 2
     elif not has_source:
-        print("error: one of --text, --url, --wifi, --email or --batch is required",
+        print("error: one of --text, --url, --wifi, --email, --vcard or "
+              "--batch is required",
               file=sys.stderr)
         return 2
     if args.wifi is None and (args.password is not None or args.auth is not None):
@@ -541,6 +676,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.email is None and (args.email_subject is not None
                                or args.email_body is not None):
         print("error: --email-subject/--email-body only apply with --email",
+              file=sys.stderr)
+        return 2
+    if args.vcard is None and (args.vcard_phone is not None
+                               or args.vcard_email is not None
+                               or args.vcard_org is not None
+                               or args.vcard_title is not None
+                               or args.vcard_url is not None):
+        print("error: --vcard-phone/--vcard-email/--vcard-org/"
+              "--vcard-title/--vcard-url only apply with --vcard",
               file=sys.stderr)
         return 2
     error_correction, raised = resolve_error_correction(

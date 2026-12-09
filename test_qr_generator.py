@@ -99,6 +99,27 @@ class UrlAndPathTests(unittest.TestCase):
         self.assertEqual(qg.normalise_url("http://example.com"),
                          "http://example.com")
 
+    def test_bare_schemes_are_not_given_https(self):
+        # tel:, mailto:, sms:, magnet: and friends never take "//",
+        # so they used to be mangled into "https://tel:..." — a QR
+        # code no phone would dial from.
+        for url in ("tel:+628123456789", "tel:021123456",
+                    "mailto:hello@example.com", "sms:+628123456789",
+                    "magnet:?xt=urn:btih:abc123",
+                    "geo:37.7749,-122.4194",
+                    "bitcoin:1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"):
+            with self.subTest(url=url):
+                self.assertEqual(qg.normalise_url(url), url)
+
+    def test_host_port_still_gets_https(self):
+        # A host:port is not a scheme: the part before ":" holds a
+        # dot (example.com:8080), or what follows is just digits
+        # (localhost:8080) — both still get https:// prepended.
+        self.assertEqual(qg.normalise_url("example.com:8080"),
+                         "https://example.com:8080")
+        self.assertEqual(qg.normalise_url("localhost:8080"),
+                         "https://localhost:8080")
+
     def test_output_path_svg_swap(self):
         self.assertEqual(qg.resolve_output_path("qr.png", "svg"), "qr.svg")
         self.assertEqual(qg.resolve_output_path("qr.svg", "svg"), "qr.svg")
@@ -510,6 +531,90 @@ class TestStrayWifiFlags(unittest.TestCase):
         self.assertIn("QR code written", stdout)
         with Image.open(out) as img:
             img.verify()
+
+
+class TestVCardPayload(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_name_only(self):
+        self.assertEqual(
+            qg.build_vcard_payload("Ada Lovelace"),
+            "BEGIN:VCARD\nVERSION:3.0\nN:Lovelace;Ada;;;\n"
+            "FN:Ada Lovelace\nEND:VCARD")
+
+    def test_single_word_name(self):
+        payload = qg.build_vcard_payload("Madonna")
+        self.assertIn("N:Madonna;;;;\nFN:Madonna\n", payload)
+
+    def test_full_contact(self):
+        payload = qg.build_vcard_payload(
+            "Ada Lovelace", phones=["+44 20 7946 0958", "+44 7700 900123"],
+            email="ada@example.com", org="Analytical Engines",
+            title="Mathematician", url="https://example.com")
+        self.assertIn("ORG:Analytical Engines\n", payload)
+        self.assertIn("TITLE:Mathematician\n", payload)
+        self.assertIn("TEL;TYPE=CELL:+44 20 7946 0958\n", payload)
+        self.assertIn("TEL;TYPE=CELL:+44 7700 900123\n", payload)
+        self.assertIn("EMAIL:ada@example.com\n", payload)
+        self.assertIn("URL:https://example.com\n", payload)
+        self.assertTrue(payload.startswith("BEGIN:VCARD\nVERSION:3.0\n"))
+        self.assertTrue(payload.endswith("END:VCARD"))
+
+    def test_values_are_vcard_escaped(self):
+        payload = qg.build_vcard_payload(
+            "Doe, John; Jr.", org="Acme, Inc.\nSecond line",
+            title="Boss; Founder")
+        self.assertIn("N:Jr.;Doe\\, John\\;;;;\n", payload)
+        self.assertIn("FN:Doe\\, John\\; Jr.\n", payload)
+        self.assertIn("ORG:Acme\\, Inc.\\nSecond line\n", payload)
+        self.assertIn("TITLE:Boss\\; Founder\n", payload)
+
+    def test_empty_name_rejected(self):
+        for bad in ("", "   "):
+            with self.assertRaisesRegex(ValueError, "must not be empty"):
+                qg.build_vcard_payload(bad)
+
+    def test_bad_vcard_email_rejected(self):
+        with self.assertRaisesRegex(ValueError, "valid email address"):
+            qg.build_vcard_payload("Ada", email="not-an-email")
+
+    def test_control_chars_rejected(self):
+        with self.assertRaisesRegex(ValueError, "control"):
+            qg.build_vcard_payload("Ada\x01Lovelace")
+        with self.assertRaisesRegex(ValueError, "control"):
+            qg.build_vcard_payload("Ada", org="Acme\x7f")
+
+    def test_cli_vcard_end_to_end(self):
+        out = str(self.dir / "ada.png")
+        code, stdout, err = run_cli(
+            "--vcard", "Ada Lovelace",
+            "--vcard-phone", "+44 20 7946 0958",
+            "--vcard-email", "ada@example.com",
+            "--vcard-org", "Analytical Engines",
+            "--out", out)
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("QR code written", stdout)
+        with Image.open(out) as img:
+            img.verify()
+
+    def test_cli_vcard_fields_need_vcard(self):
+        for extra in (["--vcard-phone", "+1"], ["--vcard-email", "a@b.co"],
+                      ["--vcard-org", "Acme"], ["--vcard-title", "Boss"],
+                      ["--vcard-url", "https://example.com"]):
+            code, _, err = run_cli("--text", "hi", *extra,
+                                   "--out", str(self.dir / "x.png"))
+            self.assertEqual(code, 2, msg=err)
+            self.assertIn("only apply with --vcard", err)
+
+    def test_cli_vcard_conflicts_with_text(self):
+        code, _, err = run_cli("--vcard", "Ada", "--text", "hi",
+                               "--out", str(self.dir / "x.png"))
+        self.assertEqual(code, 2, msg=err)
 
 
 if __name__ == "__main__":
