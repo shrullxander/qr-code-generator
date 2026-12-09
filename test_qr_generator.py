@@ -120,6 +120,18 @@ class UrlAndPathTests(unittest.TestCase):
         self.assertEqual(qg.normalise_url("localhost:8080"),
                          "https://localhost:8080")
 
+    def test_host_port_with_path_still_gets_https(self):
+        # A port followed by a path (or a query) is still a host:port,
+        # not a scheme: the old check only recognised a bare port, so
+        # "localhost:8080/app" was returned unchanged and the QR code
+        # encoded a URL no browser opens.
+        self.assertEqual(qg.normalise_url("localhost:8080/app"),
+                         "https://localhost:8080/app")
+        self.assertEqual(qg.normalise_url("myhost:3000/api/v1"),
+                         "https://myhost:3000/api/v1")
+        self.assertEqual(qg.normalise_url("localhost:8080?x=1"),
+                         "https://localhost:8080?x=1")
+
     def test_output_path_svg_swap(self):
         self.assertEqual(qg.resolve_output_path("qr.png", "svg"), "qr.svg")
         self.assertEqual(qg.resolve_output_path("qr.svg", "svg"), "qr.svg")
@@ -613,6 +625,90 @@ class TestVCardPayload(unittest.TestCase):
 
     def test_cli_vcard_conflicts_with_text(self):
         code, _, err = run_cli("--vcard", "Ada", "--text", "hi",
+                               "--out", str(self.dir / "x.png"))
+        self.assertEqual(code, 2, msg=err)
+
+
+class GeoPayloadTests(unittest.TestCase):
+    """--geo (v1.8.0): a map-location QR code from LAT,LON."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_basic_geo(self):
+        self.assertEqual(qg.build_geo_payload("37.7749,-122.4194"),
+                         "geo:37.7749,-122.4194")
+
+    def test_geo_with_label(self):
+        self.assertEqual(
+            qg.build_geo_payload("37.7749,-122.4194", "San Francisco"),
+            "geo:37.7749,-122.4194?q=San%20Francisco")
+
+    def test_geo_label_is_percent_encoded(self):
+        # "&" and "?" in a label must not break the query string.
+        self.assertEqual(
+            qg.build_geo_payload("0,0", "Café & Bar?"),
+            "geo:0.0,0.0?q=Caf%C3%A9%20%26%20Bar%3F")
+
+    def test_geo_rejects_bad_coords(self):
+        for bad in ("37.7749", "37.7749,-122.4194,0", "abc,def",
+                    "37.7749,", ",-122.4194", ""):
+            with self.subTest(coords=bad):
+                with self.assertRaisesRegex(ValueError, "--geo needs"):
+                    qg.build_geo_payload(bad)
+
+    def test_geo_rejects_out_of_range(self):
+        for bad, what in (("91,0", "latitude"), ("-91,0", "latitude"),
+                          ("0,181", "longitude"), ("0,-181", "longitude")):
+            with self.subTest(coords=bad):
+                with self.assertRaisesRegex(ValueError, what):
+                    qg.build_geo_payload(bad)
+        # The boundaries themselves are valid.
+        self.assertEqual(qg.build_geo_payload("90,180"),
+                         "geo:90.0,180.0")
+        self.assertEqual(qg.build_geo_payload("-90,-180"),
+                         "geo:-90.0,-180.0")
+
+    def test_geo_rejects_nan_and_inf(self):
+        # float("nan") parses, so the range check is what catches it.
+        for bad in ("nan,0", "0,inf", "inf,0", "0,-inf"):
+            with self.subTest(coords=bad):
+                with self.assertRaises(ValueError):
+                    qg.build_geo_payload(bad)
+
+    def test_geo_label_rejects_control_chars(self):
+        with self.assertRaisesRegex(ValueError, "control"):
+            qg.build_geo_payload("0,0", "bad\nlabel")
+
+    def test_cli_geo_end_to_end(self):
+        out = str(self.dir / "sf.png")
+        code, stdout, err = run_cli(
+            "--geo", "37.7749,-122.4194", "--geo-label", "San Francisco",
+            "--out", out)
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("QR code written", stdout)
+        with Image.open(out) as img:
+            img.verify()
+
+    def test_cli_geo_rejects_bad_coords(self):
+        code, _, err = run_cli("--geo", "91,0",
+                               "--out", str(self.dir / "x.png"))
+        self.assertEqual(code, 1)
+        self.assertIn("latitude", err)
+        self.assertFalse((self.dir / "x.png").exists())
+
+    def test_cli_geo_label_needs_geo(self):
+        code, _, err = run_cli("--text", "hi", "--geo-label", "SF",
+                               "--out", str(self.dir / "x.png"))
+        self.assertEqual(code, 2)
+        self.assertIn("--geo-label only applies with --geo", err)
+
+    def test_cli_geo_conflicts_with_text(self):
+        code, _, err = run_cli("--geo", "0,0", "--text", "hi",
                                "--out", str(self.dir / "x.png"))
         self.assertEqual(code, 2, msg=err)
 

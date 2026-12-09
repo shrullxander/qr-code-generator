@@ -1,8 +1,8 @@
 # qr-code-generator
 
 A small, dependency-light command-line tool that generates a QR code **PNG
-or SVG** from plain text, a URL, WiFi credentials, or an email address.
-Offline, no accounts, no keys.
+or SVG** from plain text, a URL, WiFi credentials, an email address, a map
+location, or a vCard contact. Offline, no accounts, no keys.
 
 ## Install
 
@@ -33,6 +33,10 @@ python qr_generator.py --email hello@example.com --email-subject "Say hi" --emai
 
 # vCard contact — scanning the code adds the contact to the phone
 python qr_generator.py --vcard "Ada Lovelace" --vcard-phone "+44 20 7946 0958" --vcard-email ada@example.com --vcard-org "Analytical Engines" --out ada.png
+
+# Map location — scanning the code opens the pin in the phone's maps app
+python qr_generator.py --geo "37.7749,-122.4194" --out sf.png
+python qr_generator.py --geo "37.7749,-122.4194" --geo-label "San Francisco" --out sf.png
 
 # SVG output — scalable vector, ideal for print (use --svg as shorthand)
 python qr_generator.py --url https://example.com --format svg --out site.svg
@@ -65,6 +69,8 @@ python qr_generator.py --text "Hello, world!" --fill-color "#1a2b3c" --back-colo
 | `--email ADDRESS` | Email address to encode as a `mailto:` link | — |
 | `--email-subject SUBJECT` | Subject line for `--email` (percent-encoded into the link) | — |
 | `--email-body BODY` | Body text for `--email` (percent-encoded into the link) | — |
+| `--geo LAT,LON` | Map location to encode as a `geo:` link (latitude -90..90, longitude -180..180) | — |
+| `--geo-label TEXT` | Place name for `--geo` (percent-encoded as `?q=`, so the map shows the name as well as the pin) | — |
 | `--vcard NAME` | Contact name to encode as a vCard 3.0 contact card | — |
 | `--vcard-phone PHONE` | Phone number for `--vcard` (repeatable; one `TEL` line each) | — |
 | `--vcard-email EMAIL` | Email address for `--vcard` | — |
@@ -85,10 +91,11 @@ python qr_generator.py --text "Hello, world!" --fill-color "#1a2b3c" --back-colo
 | `--out-dir DIR` | Output directory for `--batch` mode (created if needed) | `qr-batch` |
 | `--version` | Print version and exit | — |
 
-Exactly one of `--text`, `--url`, `--wifi`, `--email`, `--vcard`, or `--batch` is required.
-`--batch` cannot be combined with `--text`/`--url`/`--wifi`/`--email`/`--vcard` or with
+Exactly one of `--text`, `--url`, `--wifi`, `--email`, `--geo`, `--vcard`, or `--batch` is required.
+`--batch` cannot be combined with `--text`/`--url`/`--wifi`/`--email`/`--geo`/`--vcard` or with
 `--out` (use `--out-dir` instead). `--password`/`--auth` only apply with
-`--wifi`, `--email-subject`/`--email-body` only with `--email`, and the
+`--wifi`, `--email-subject`/`--email-body` only with `--email`, `--geo-label`
+only with `--geo`, and the
 `--vcard-*` fields only with `--vcard` — passing
 them without their source flag is now an error instead of being silently
 ignored (v1.6.0).

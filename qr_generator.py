@@ -6,6 +6,8 @@ Usage:
     python qr_generator.py --url https://example.com --out site.png
     python qr_generator.py --wifi "My Network" --password "s3cr3t!" --auth WPA --out wifi.png
     python qr_generator.py --email hello@example.com --email-subject "Hi" --email-body "Hello!" --out mail.png
+    python qr_generator.py --geo "37.7749,-122.4194" --out sf.png
+    python qr_generator.py --geo "37.7749,-122.4194" --geo-label "San Francisco" --out sf.png
     python qr_generator.py --vcard "Ada Lovelace" --vcard-phone "+44 20 7946 0958" --vcard-email ada@example.com --vcard-org "Analytical Engines" --out ada.png
     python qr_generator.py --text "Hello, world!" --format svg --out hello.svg
     python qr_generator.py --url https://example.com --error-correction H --out sturdy.png
@@ -33,7 +35,7 @@ from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, 
 from qrcode.exceptions import DataOverflowError
 from qrcode.image.svg import SvgImage
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 ERROR_CORRECTION_LEVELS = {
     "L": ERROR_CORRECT_L,  # ~7% of codewords can be restored
@@ -212,6 +214,41 @@ def build_mailto_payload(address: str, subject: str | None = None,
     return payload
 
 
+def build_geo_payload(coords: str, label: str | None = None) -> str:
+    """Build a ``geo:`` payload for a map-location QR code.
+
+    ``coords`` is ``"LAT,LON"`` (e.g. ``"37.7749,-122.4194"``); the
+    latitude must be -90..90 and the longitude -180..180, and both
+    must parse as numbers. Phones open the location straight in their
+    maps app. With ``label`` the payload becomes
+    ``geo:LAT,LON?q=<label>`` (percent-encoded), so the map shows the
+    place name as well as the pin.
+    """
+    parts = coords.split(",")
+    if len(parts) != 2:
+        raise ValueError(
+            f"--geo needs LAT,LON (got {coords!r}); expected something "
+            "like --geo \"37.7749,-122.4194\"")
+    try:
+        lat = float(parts[0].strip())
+        lon = float(parts[1].strip())
+    except ValueError:
+        raise ValueError(
+            f"--geo needs numeric LAT,LON (got {coords!r}); expected "
+            "something like --geo \"37.7749,-122.4194\"") from None
+    if not -90 <= lat <= 90:
+        raise ValueError(
+            f"--geo latitude must be between -90 and 90 (got {lat})")
+    if not -180 <= lon <= 180:
+        raise ValueError(
+            f"--geo longitude must be between -180 and 180 (got {lon})")
+    if label is not None:
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in label):
+            raise ValueError("--geo-label must not contain control characters")
+        return f"geo:{lat},{lon}?q={quote(label, safe='')}"
+    return f"geo:{lat},{lon}"
+
+
 def escape_vcard_value(value: str) -> str:
     """Escape a vCard text value: backslash, newline, ';' and ','.
 
@@ -292,7 +329,9 @@ def normalise_url(url: str) -> str:
     ``https://tel:...``. A host:port like ``example.com:8080`` or
     ``localhost:8080`` is NOT a scheme (the part before ``:`` holds a
     dot, or what follows it is just digits), so it still gets
-    ``https://`` prepended like any other bare host.
+    ``https://`` prepended like any other bare host — and so does a
+    host:port with a path (``localhost:8080/app``): what follows the
+    colon is a port number and then a path, not a scheme's payload.
     """
     if "://" in url:
         return url
@@ -302,6 +341,14 @@ def normalise_url(url: str) -> str:
         if scheme in _BARE_SCHEMES:
             return url
         if "." not in scheme and rest and not rest.isdigit():
+            # A port number followed by a path ("8080/app") is still a
+            # host:port, not a scheme: the old check only recognised a
+            # bare port ("8080"), so "localhost:8080/app" was returned
+            # unchanged and the QR code encoded a URL no browser opens.
+            if re.match(r"^\d+([/?].*)?$", rest):
+                print("note: no scheme in URL, assuming https://",
+                      file=sys.stderr)
+                return "https://" + url
             return url
     print("note: no scheme in URL, assuming https://", file=sys.stderr)
     return "https://" + url
@@ -310,7 +357,7 @@ def normalise_url(url: str) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="qr_generator.py",
-        description="Generate a QR code PNG or SVG from text, a URL, WiFi credentials, an email address, or a vCard contact.",
+        description="Generate a QR code PNG or SVG from text, a URL, WiFi credentials, an email address, a map location, or a vCard contact.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
@@ -320,6 +367,10 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--wifi", metavar="SSID", help="WiFi network name (SSID) to encode")
     source.add_argument("--email", metavar="ADDRESS",
                         help="email address to encode as a mailto: link")
+    source.add_argument("--geo", metavar="LAT,LON",
+                        help="map location to encode as a geo: link "
+                             "(e.g. --geo \"37.7749,-122.4194\"; add a "
+                             "place name with --geo-label)")
     source.add_argument("--vcard", metavar="NAME",
                         help="contact name to encode as a vCard (scans "
                              "straight into the phone's contacts; add "
@@ -346,6 +397,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--email-body", metavar="BODY", default=None,
                         help="body text for --email (percent-encoded into "
                              "the mailto: link)")
+    parser.add_argument("--geo-label", metavar="TEXT", default=None,
+                        help="place name for --geo (percent-encoded into "
+                             "the geo: link as ?q=, so the map shows the "
+                             "name as well as the pin)")
     parser.add_argument("--vcard-phone", metavar="PHONE", default=None,
                         action="append",
                         help="phone number for --vcard (repeatable; one "
@@ -408,6 +463,8 @@ def resolve_payload(args: argparse.Namespace) -> str:
     if args.email is not None:
         return build_mailto_payload(args.email, args.email_subject,
                                     args.email_body)
+    if args.geo is not None:
+        return build_geo_payload(args.geo, args.geo_label)
     if args.vcard is not None:
         return build_vcard_payload(args.vcard, phones=args.vcard_phone,
                                    email=args.vcard_email,
@@ -651,18 +708,18 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     has_source = (args.text is not None or args.url is not None
                   or args.wifi is not None or args.email is not None
-                  or args.vcard is not None)
+                  or args.geo is not None or args.vcard is not None)
     if args.batch is not None:
         if has_source:
             print("error: --batch cannot be combined with "
-                  "--text/--url/--wifi/--email/--vcard", file=sys.stderr)
+                  "--text/--url/--wifi/--email/--geo/--vcard", file=sys.stderr)
             return 2
         if args.out is not None:
             print("error: --batch writes into a directory; use --out-dir "
                   "instead of --out", file=sys.stderr)
             return 2
     elif not has_source:
-        print("error: one of --text, --url, --wifi, --email, --vcard or "
+        print("error: one of --text, --url, --wifi, --email, --geo, --vcard or "
               "--batch is required",
               file=sys.stderr)
         return 2
@@ -676,6 +733,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.email is None and (args.email_subject is not None
                                or args.email_body is not None):
         print("error: --email-subject/--email-body only apply with --email",
+              file=sys.stderr)
+        return 2
+    if args.geo is None and args.geo_label is not None:
+        # --geo-label only applies with --geo; it used to be silently
+        # ignored otherwise, so a typo'd --geo-label looked like it
+        # did something while the code encoded something else.
+        print("error: --geo-label only applies with --geo",
               file=sys.stderr)
         return 2
     if args.vcard is None and (args.vcard_phone is not None
