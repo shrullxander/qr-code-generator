@@ -132,6 +132,23 @@ class UrlAndPathTests(unittest.TestCase):
         self.assertEqual(qg.normalise_url("localhost:8080?x=1"),
                          "https://localhost:8080?x=1")
 
+    def test_scheme_marker_in_query_or_fragment_is_not_a_scheme(self):
+        # Regression: "://" anywhere in the string used to count as a
+        # scheme, so a bare host whose query string or fragment held a
+        # URL was returned unchanged — a QR code no browser opens.
+        self.assertEqual(
+            qg.normalise_url("example.com/?next=https://other.com"),
+            "https://example.com/?next=https://other.com")
+        self.assertEqual(qg.normalise_url("example.com?x=http://y"),
+                         "https://example.com?x=http://y")
+        self.assertEqual(qg.normalise_url("example.com#frag://x"),
+                         "https://example.com#frag://x")
+        # A real scheme up front is still left alone, even when the
+        # query holds another URL.
+        self.assertEqual(
+            qg.normalise_url("https://example.com/?next=https://other.com"),
+            "https://example.com/?next=https://other.com")
+
     def test_output_path_svg_swap(self):
         self.assertEqual(qg.resolve_output_path("qr.png", "svg"), "qr.svg")
         self.assertEqual(qg.resolve_output_path("qr.svg", "svg"), "qr.svg")
@@ -508,6 +525,120 @@ class TestEmailPayload(unittest.TestCase):
                                "--out", str(self.dir / "x.png"))
         self.assertEqual(code, 2)
         self.assertIn("not allowed with", err)
+
+
+class TestSmsPayload(unittest.TestCase):
+    """--sms NUMBER [--sms-body TEXT] (v1.9.0)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.logo = self.dir / "logo.png"
+        _make_logo(self.logo)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_number_only(self):
+        self.assertEqual(qg.build_sms_payload("+6281382842626"),
+                         "SMSTO:+6281382842626")
+
+    def test_number_kept_verbatim(self):
+        # Spaces, dashes and parentheses are dialling separators: the
+        # number is kept as given, so what is typed is what is dialled.
+        self.assertEqual(qg.build_sms_payload("+62 813-8284-2626"),
+                         "SMSTO:+62 813-8284-2626")
+        self.assertEqual(qg.build_sms_payload("(021) 123-4567"),
+                         "SMSTO:(021) 123-4567")
+
+    def test_body_is_percent_encoded(self):
+        self.assertEqual(
+            qg.build_sms_payload("+62 813-8284-2626", "Hello!"),
+            "SMSTO:+62 813-8284-2626:Hello%21")
+        # ":", "&", "?" and newlines must not break the payload.
+        self.assertEqual(
+            qg.build_sms_payload("+1", "Meet at 5:30 & bring snacks?"),
+            "SMSTO:+1:Meet%20at%205%3A30%20%26%20bring%20snacks%3F")
+        self.assertEqual(
+            qg.build_sms_payload("+1", "line1\nline2"),
+            "SMSTO:+1:line1%0Aline2")
+
+    def test_number_validation(self):
+        for bad in ("", "   ", "abc", "+62abc", "123*456", "123#456",
+                    "123:456", "123;456", "123.456", "123/456", "+",
+                    "   +   ", "++62", "62+813"):
+            with self.subTest(number=bad):
+                with self.assertRaisesRegex(
+                        ValueError, "must be a phone number|must not be empty"):
+                    qg.build_sms_payload(bad)
+
+    def test_body_control_chars_are_encoded(self):
+        # Like --email-body, a stray control character is percent-encoded
+        # rather than breaking the payload.
+        self.assertEqual(qg.build_sms_payload("+1", "bad\x01body"),
+                         "SMSTO:+1:bad%01body")
+
+    def test_cli_sms_end_to_end(self):
+        out = str(self.dir / "sms.png")
+        code, stdout, err = run_cli(
+            "--sms", "+62 813-8284-2626", "--sms-body", "Hello!",
+            "--out", out)
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("QR code written", stdout)
+        with Image.open(out) as img:
+            img.verify()
+
+    def test_cli_sms_svg_with_colours_and_ec(self):
+        # The payload must compose with --format svg, --error-correction
+        # and --fill-color/--back-color.
+        out = str(self.dir / "sms.svg")
+        code, stdout, err = run_cli(
+            "--sms", "+62 813-8284-2626", "--sms-body", "Hi",
+            "--format", "svg", "--error-correction", "H",
+            "--fill-color", "#1a2b3c", "--back-color", "#f5f0e6",
+            "--out", out)
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("QR code written", stdout)
+        text = Path(out).read_text(encoding="utf-8").lower()
+        self.assertIn("<svg", text)
+        self.assertIn("#1a2b3c", text)
+        self.assertIn("#f5f0e6", text)
+
+    def test_cli_sms_with_logo(self):
+        out = str(self.dir / "sms-logo.png")
+        code, stdout, err = run_cli(
+            "--sms", "+62 813-8284-2626", "--sms-body", "Hi",
+            "--logo", str(self.logo), "--out", out)
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("raised to H", err)
+        with Image.open(out) as img:
+            img.verify()
+
+    def test_cli_sms_rejects_bad_number(self):
+        code, _, err = run_cli("--sms", "not-a-number",
+                               "--out", str(self.dir / "x.png"))
+        self.assertEqual(code, 1)
+        self.assertIn("must be a phone number", err)
+        self.assertFalse((self.dir / "x.png").exists())
+
+    def test_cli_sms_body_needs_sms(self):
+        code, _, err = run_cli("--text", "hi", "--sms-body", "Hello",
+                               "--out", str(self.dir / "x.png"))
+        self.assertEqual(code, 2)
+        self.assertIn("--sms-body only applies with --sms", err)
+
+    def test_cli_sms_conflicts_with_text(self):
+        code, _, err = run_cli("--sms", "+1", "--text", "hi",
+                               "--out", str(self.dir / "x.png"))
+        self.assertEqual(code, 2)
+        self.assertIn("not allowed with", err)
+
+    def test_cli_sms_conflicts_with_batch(self):
+        batch = self.dir / "payloads.txt"
+        batch.write_text("hello\n", encoding="utf-8")
+        code, _, err = run_cli("--batch", str(batch), "--sms", "+1")
+        self.assertEqual(code, 2)
+        self.assertIn("cannot be combined", err)
 
 
 class TestStrayWifiFlags(unittest.TestCase):

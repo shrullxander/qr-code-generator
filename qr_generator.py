@@ -6,6 +6,7 @@ Usage:
     python qr_generator.py --url https://example.com --out site.png
     python qr_generator.py --wifi "My Network" --password "s3cr3t!" --auth WPA --out wifi.png
     python qr_generator.py --email hello@example.com --email-subject "Hi" --email-body "Hello!" --out mail.png
+    python qr_generator.py --sms "+62 813-8284-2626" --sms-body "Hello!" --out sms.png
     python qr_generator.py --geo "37.7749,-122.4194" --out sf.png
     python qr_generator.py --geo "37.7749,-122.4194" --geo-label "San Francisco" --out sf.png
     python qr_generator.py --vcard "Ada Lovelace" --vcard-phone "+44 20 7946 0958" --vcard-email ada@example.com --vcard-org "Analytical Engines" --out ada.png
@@ -35,7 +36,7 @@ from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, 
 from qrcode.exceptions import DataOverflowError
 from qrcode.image.svg import SvgImage
 
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 
 ERROR_CORRECTION_LEVELS = {
     "L": ERROR_CORRECT_L,  # ~7% of codewords can be restored
@@ -214,6 +215,39 @@ def build_mailto_payload(address: str, subject: str | None = None,
     return payload
 
 
+# An SMS number is digits with the separators people actually dial
+# with: spaces, dashes and parentheses, plus a leading "+" for an
+# international number. Anything else (letters, "*", "#", ":", ";",
+# ".", ...) is rejected — ":" would break the SMSTO: parsing, and a
+# letter in a dial string is never a phone number.
+_SMS_NUMBER_RE = re.compile(r"^\+?[0-9 ()-]+$")
+
+
+def build_sms_payload(number: str, body: str | None = None) -> str:
+    """Build an ``SMSTO:number:body`` payload for an SMS QR code.
+
+    Scanning the code opens the phone's SMS composer addressed to
+    *number* with *body* pre-filled. The number must hold at least
+    one digit and nothing but digits, spaces, dashes, parentheses
+    and a leading ``+``; it is kept exactly as given (apart from
+    surrounding whitespace) so what the user typed is what gets
+    dialled. The body, when given, is percent-encoded so spaces,
+    newlines, ``:``, ``&`` and ``?`` survive as literal text instead
+    of breaking the payload (same treatment as --email-body).
+    """
+    number = number.strip()
+    if not number:
+        raise ValueError("--sms number must not be empty")
+    if not _SMS_NUMBER_RE.match(number) or not any(ch.isdigit() for ch in number):
+        raise ValueError(
+            f"--sms number must be a phone number (digits, spaces, "
+            f"dashes, parentheses and a leading '+'; got {number!r})"
+        )
+    if body is None:
+        return f"SMSTO:{number}"
+    return f"SMSTO:{number}:{quote(body, safe='')}"
+
+
 def build_geo_payload(coords: str, label: str | None = None) -> str:
     """Build a ``geo:`` payload for a map-location QR code.
 
@@ -332,9 +366,23 @@ def normalise_url(url: str) -> str:
     ``https://`` prepended like any other bare host — and so does a
     host:port with a path (``localhost:8080/app``): what follows the
     colon is a port number and then a path, not a scheme's payload.
+    ``"://"`` only counts as a scheme marker when it appears before
+    the first ``/``, ``?`` or ``#``: a bare host whose query string or
+    fragment happens to contain a URL (``example.com/?next=https://
+    other.com``) has no scheme of its own, so it still gets
+    ``https://`` — the old check saw the ``"://"`` anywhere in the
+    string and returned the host unchanged, encoding a URL no
+    browser opens.
     """
-    if "://" in url:
-        return url
+    marker = url.find("://")
+    if marker != -1:
+        first_delim = len(url)
+        for delim in ("/", "?", "#"):
+            idx = url.find(delim)
+            if idx != -1:
+                first_delim = min(first_delim, idx)
+        if marker < first_delim:
+            return url
     match = _SCHEME_RE.match(url)
     if match:
         scheme, rest = match.group(1).lower(), match.group(2)
@@ -357,7 +405,7 @@ def normalise_url(url: str) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="qr_generator.py",
-        description="Generate a QR code PNG or SVG from text, a URL, WiFi credentials, an email address, a map location, or a vCard contact.",
+        description="Generate a QR code PNG or SVG from text, a URL, WiFi credentials, an email address, an SMS number, a map location, or a vCard contact.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
@@ -367,6 +415,10 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--wifi", metavar="SSID", help="WiFi network name (SSID) to encode")
     source.add_argument("--email", metavar="ADDRESS",
                         help="email address to encode as a mailto: link")
+    source.add_argument("--sms", metavar="NUMBER",
+                        help="phone number to encode as an SMSTO: link "
+                             "(scanning opens the SMS composer; add a "
+                             "pre-filled message with --sms-body)")
     source.add_argument("--geo", metavar="LAT,LON",
                         help="map location to encode as a geo: link "
                              "(e.g. --geo \"37.7749,-122.4194\"; add a "
@@ -380,7 +432,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="batch mode: read one payload per line from "
                              "FILE (blank lines and #-comments skipped) and "
                              "write one QR code per line into --out-dir; "
-                             "cannot be combined with --text/--url/--wifi/--email/--vcard "
+                             "cannot be combined with --text/--url/--wifi/--email/--sms/--vcard "
                              "or --out")
     parser.add_argument("--out-dir", metavar="DIR", default=None,
                         help="output directory for --batch mode "
@@ -397,6 +449,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--email-body", metavar="BODY", default=None,
                         help="body text for --email (percent-encoded into "
                              "the mailto: link)")
+    parser.add_argument("--sms-body", metavar="TEXT", default=None,
+                        help="message text for --sms (percent-encoded into "
+                             "the SMSTO: link, so spaces, newlines and ':' "
+                             "survive as literal text)")
     parser.add_argument("--geo-label", metavar="TEXT", default=None,
                         help="place name for --geo (percent-encoded into "
                              "the geo: link as ?q=, so the map shows the "
@@ -463,6 +519,8 @@ def resolve_payload(args: argparse.Namespace) -> str:
     if args.email is not None:
         return build_mailto_payload(args.email, args.email_subject,
                                     args.email_body)
+    if args.sms is not None:
+        return build_sms_payload(args.sms, args.sms_body)
     if args.geo is not None:
         return build_geo_payload(args.geo, args.geo_label)
     if args.vcard is not None:
@@ -708,18 +766,19 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     has_source = (args.text is not None or args.url is not None
                   or args.wifi is not None or args.email is not None
+                  or args.sms is not None
                   or args.geo is not None or args.vcard is not None)
     if args.batch is not None:
         if has_source:
             print("error: --batch cannot be combined with "
-                  "--text/--url/--wifi/--email/--geo/--vcard", file=sys.stderr)
+                  "--text/--url/--wifi/--email/--sms/--geo/--vcard", file=sys.stderr)
             return 2
         if args.out is not None:
             print("error: --batch writes into a directory; use --out-dir "
                   "instead of --out", file=sys.stderr)
             return 2
     elif not has_source:
-        print("error: one of --text, --url, --wifi, --email, --geo, --vcard or "
+        print("error: one of --text, --url, --wifi, --email, --sms, --geo, --vcard or "
               "--batch is required",
               file=sys.stderr)
         return 2
@@ -733,6 +792,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.email is None and (args.email_subject is not None
                                or args.email_body is not None):
         print("error: --email-subject/--email-body only apply with --email",
+              file=sys.stderr)
+        return 2
+    if args.sms is None and args.sms_body is not None:
+        print("error: --sms-body only applies with --sms",
               file=sys.stderr)
         return 2
     if args.geo is None and args.geo_label is not None:

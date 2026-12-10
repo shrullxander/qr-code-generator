@@ -1,8 +1,8 @@
 # qr-code-generator
 
 A small, dependency-light command-line tool that generates a QR code **PNG
-or SVG** from plain text, a URL, WiFi credentials, an email address, a map
-location, or a vCard contact. Offline, no accounts, no keys.
+or SVG** from plain text, a URL, WiFi credentials, an email address, an SMS
+number, a map location, or a vCard contact. Offline, no accounts, no keys.
 
 ## Install
 
@@ -30,6 +30,10 @@ python qr_generator.py --wifi "Coffee Shop" --auth nopass --out wifi-open.png
 # Email — scanning the code opens a pre-addressed compose window
 python qr_generator.py --email hello@example.com --out mail.png
 python qr_generator.py --email hello@example.com --email-subject "Say hi" --email-body "Hello!" --out mail.png
+
+# SMS — scanning the code opens the SMS composer addressed to the number
+python qr_generator.py --sms "+62 813-8284-2626" --out sms.png
+python qr_generator.py --sms "+62 813-8284-2626" --sms-body "Hello, this is me!" --out sms.png
 
 # vCard contact — scanning the code adds the contact to the phone
 python qr_generator.py --vcard "Ada Lovelace" --vcard-phone "+44 20 7946 0958" --vcard-email ada@example.com --vcard-org "Analytical Engines" --out ada.png
@@ -69,6 +73,8 @@ python qr_generator.py --text "Hello, world!" --fill-color "#1a2b3c" --back-colo
 | `--email ADDRESS` | Email address to encode as a `mailto:` link | — |
 | `--email-subject SUBJECT` | Subject line for `--email` (percent-encoded into the link) | — |
 | `--email-body BODY` | Body text for `--email` (percent-encoded into the link) | — |
+| `--sms NUMBER` | Phone number to encode as an `SMSTO:` link (digits, spaces, dashes, parentheses, leading `+`) | — |
+| `--sms-body TEXT` | Message text for `--sms` (percent-encoded into the link) | — |
 | `--geo LAT,LON` | Map location to encode as a `geo:` link (latitude -90..90, longitude -180..180) | — |
 | `--geo-label TEXT` | Place name for `--geo` (percent-encoded as `?q=`, so the map shows the name as well as the pin) | — |
 | `--vcard NAME` | Contact name to encode as a vCard 3.0 contact card | — |
@@ -91,10 +97,11 @@ python qr_generator.py --text "Hello, world!" --fill-color "#1a2b3c" --back-colo
 | `--out-dir DIR` | Output directory for `--batch` mode (created if needed) | `qr-batch` |
 | `--version` | Print version and exit | — |
 
-Exactly one of `--text`, `--url`, `--wifi`, `--email`, `--geo`, `--vcard`, or `--batch` is required.
-`--batch` cannot be combined with `--text`/`--url`/`--wifi`/`--email`/`--geo`/`--vcard` or with
+Exactly one of `--text`, `--url`, `--wifi`, `--email`, `--sms`, `--geo`, `--vcard`, or `--batch` is required.
+`--batch` cannot be combined with `--text`/`--url`/`--wifi`/`--email`/`--sms`/`--geo`/`--vcard` or with
 `--out` (use `--out-dir` instead). `--password`/`--auth` only apply with
-`--wifi`, `--email-subject`/`--email-body` only with `--email`, `--geo-label`
+`--wifi`, `--email-subject`/`--email-body` only with `--email`, `--sms-body`
+only with `--sms`, `--geo-label`
 only with `--geo`, and the
 `--vcard-*` fields only with `--vcard` — passing
 them without their source flag is now an error instead of being silently
@@ -153,6 +160,13 @@ python qr_generator.py --batch tables.txt --out-dir codes/
   domain, no whitespace or control characters) and the subject/body are
   percent-encoded, so `&`, `?`, spaces and newlines survive as literal
   text instead of breaking the link.
+- **SMS payloads follow the de-facto `SMSTO:number:body` format.**
+  The number must hold at least one digit and nothing but digits,
+  spaces, dashes, parentheses and a leading `+` (letters and other
+  characters are rejected — `:` would break the payload); it is kept
+  exactly as given, so what is typed is what gets dialled. The body
+  is percent-encoded, so spaces, newlines, `:` and `&` survive as
+  literal text.
 - **vCard payloads follow vCard 3.0.** `--vcard NAME` writes `N` (last
   word as family name) and `FN`, plus `ORG`, `TITLE`, one `TEL;TYPE=CELL`
   line per `--vcard-phone`, `EMAIL` and `URL` when given. Values are
