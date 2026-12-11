@@ -2,7 +2,7 @@
 
 A small, dependency-light command-line tool that generates a QR code **PNG
 or SVG** from plain text, a URL, WiFi credentials, an email address, an SMS
-number, a map location, or a vCard contact. Offline, no accounts, no keys.
+number, a map location, a vCard contact, or a calendar event. Offline, no accounts, no keys.
 
 ## Install
 
@@ -41,6 +41,10 @@ python qr_generator.py --vcard "Ada Lovelace" --vcard-phone "+44 20 7946 0958" -
 # Map location — scanning the code opens the pin in the phone's maps app
 python qr_generator.py --geo "37.7749,-122.4194" --out sf.png
 python qr_generator.py --geo "37.7749,-122.4194" --geo-label "San Francisco" --out sf.png
+
+# Calendar event — scanning the code offers to add the event to the phone's calendar
+python qr_generator.py --calendar "Team standup" --cal-start 2026-12-25T10:00 --out standup.png
+python qr_generator.py --calendar "Team standup" --cal-start 2026-12-25T10:00 --cal-end 2026-12-25T10:30 --cal-location "Room 3" --cal-description "Weekly sync" --out standup.png
 
 # SVG output — scalable vector, ideal for print (use --svg as shorthand)
 python qr_generator.py --url https://example.com --format svg --out site.svg
@@ -83,6 +87,11 @@ python qr_generator.py --text "Hello, world!" --fill-color "#1a2b3c" --back-colo
 | `--vcard-org ORG` | Organization / company for `--vcard` | — |
 | `--vcard-title TITLE` | Job title for `--vcard` | — |
 | `--vcard-url URL` | Website for `--vcard` (kept verbatim) | — |
+| `--calendar SUMMARY` | Event title to encode as a calendar event (`VCALENDAR`/`VEVENT`; scanning offers to add it to the phone's calendar) | — |
+| `--cal-start DATETIME` | Start date/time for `--calendar`, e.g. `2026-12-25T10:00` (a space may replace the `T`; seconds optional; a bare date means midnight) | — |
+| `--cal-end DATETIME` | End date/time for `--calendar` (same format; must be after `--cal-start`) | — |
+| `--cal-location TEXT` | Location for `--calendar` | — |
+| `--cal-description TEXT` | Description for `--calendar` | — |
 | `--out PATH` | Output path (extension adjusted to match `--format`) | `qr.png` |
 | `--format {png,svg}` | Output format: `png` (raster) or `svg` (vector) | `png` |
 | `--svg` | Shorthand for `--format svg` | — |
@@ -97,15 +106,18 @@ python qr_generator.py --text "Hello, world!" --fill-color "#1a2b3c" --back-colo
 | `--out-dir DIR` | Output directory for `--batch` mode (created if needed) | `qr-batch` |
 | `--version` | Print version and exit | — |
 
-Exactly one of `--text`, `--url`, `--wifi`, `--email`, `--sms`, `--geo`, `--vcard`, or `--batch` is required.
-`--batch` cannot be combined with `--text`/`--url`/`--wifi`/`--email`/`--sms`/`--geo`/`--vcard` or with
+Exactly one of `--text`, `--url`, `--wifi`, `--email`, `--sms`, `--geo`, `--vcard`, `--calendar`, or `--batch` is required.
+`--batch` cannot be combined with `--text`/`--url`/`--wifi`/`--email`/`--sms`/`--geo`/`--vcard`/`--calendar` or with
 `--out` (use `--out-dir` instead). `--password`/`--auth` only apply with
 `--wifi`, `--email-subject`/`--email-body` only with `--email`, `--sms-body`
 only with `--sms`, `--geo-label`
-only with `--geo`, and the
-`--vcard-*` fields only with `--vcard` — passing
+only with `--geo`, the
+`--vcard-*` fields only with `--vcard`, and the
+`--cal-*` fields only with `--calendar` — passing
 them without their source flag is now an error instead of being silently
-ignored (v1.6.0).
+ignored (v1.6.0). Bad `--calendar` input (a missing or unparseable
+`--cal-start`, an end that is not after the start, an empty summary) is
+an argument error and exits 2.
 
 ### Examples
 
@@ -172,6 +184,14 @@ python qr_generator.py --batch tables.txt --out-dir codes/
   line per `--vcard-phone`, `EMAIL` and `URL` when given. Values are
   vCard-escaped (`\`, newline, `;`, `,`); other control characters are
   rejected, and the email gets the same validation as `--email`.
+- **Calendar payloads follow iCalendar (`VCALENDAR`/`VEVENT`).**
+  `--calendar SUMMARY` needs `--cal-start` (e.g. `2026-12-25T10:00`; a
+  space may replace the `T`, seconds are optional, a bare date means
+  midnight); `--cal-end` must be after the start when given. Times are
+  floating local time — no timezone suffix is accepted, so none can be
+  silently dropped. Summary, location and description are iCalendar-
+  escaped (`\`, newline, `;`, `,`); other control characters are
+  rejected. Bad calendar input exits 2 with a plain-language message.
 - **A URL keeps any scheme it already has.** `tel:`, `mailto:`, `sms:`,
   `magnet:` and other schemes that never take `//` are left alone
   (they used to be mangled into `https://tel:...`); a bare host — or a
@@ -190,7 +210,22 @@ python qr_generator.py --batch tables.txt --out-dir codes/
 - **Scanning depends on the reader.** A code printed too small, on a glossy
   surface, or with too little contrast may not scan even though the PNG is
   valid. Use `--error-correction H` and a larger `--box-size` for print.
-```
+- **Batch files are read as UTF-8 with a BOM stripped.** A file saved
+  with a byte-order mark (the Windows Notepad default) no longer smuggles
+  U+FEFF into the first payload.
+
+## Changelog
+
+- **v1.10.0** — `--calendar` (calendar-event QR codes: `--cal-start`,
+  `--cal-end`, `--cal-location`, `--cal-description`); batch files with a
+  UTF-8 BOM no longer corrupt the first payload.
+- **v1.9.0** — `--sms` / `--sms-body` (`SMSTO:` payloads).
+- **v1.8.0** — `--geo` / `--geo-label` (map-location QR codes).
+- **v1.7.0** — `--vcard` contact cards.
+- **v1.6.0** — `--email` / `--email-subject` / `--email-body`; stray
+  source-specific flags are errors instead of being silently ignored.
+- **v1.5.0** — `--fill-color` / `--back-color`.
+- **v1.4.0** — `--batch` mode.
 
 ## License
 

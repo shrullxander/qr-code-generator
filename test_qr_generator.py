@@ -381,6 +381,30 @@ class TestBatchMode(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("--out-dir", err)
 
+    def test_batch_strips_utf8_bom(self):
+        # Regression (v1.10.0): a batch file saved with a UTF-8 BOM
+        # (what Windows Notepad writes by default) used to smuggle
+        # U+FEFF into the first payload, so the first QR encoded
+        # "\ufeffhello" instead of "hello". The BOM run must now
+        # produce byte-identical codes to a clean run (PNG output is
+        # deterministic for the same payload).
+        bom = self._write_batch("hello\nworld\n")
+        with open(bom, "rb") as f:
+            raw = f.read()
+        bom_path = self.dir / "bom-payloads.txt"
+        bom_path.write_bytes(b"\xef\xbb\xbf" + raw)
+        bom_dir = str(self.dir / "bom-codes")
+        clean_dir = str(self.dir / "clean-codes")
+        code, _, err = run_cli("--batch", str(bom_path), "--out-dir", bom_dir)
+        self.assertEqual(code, 0, msg=err)
+        code, _, err = run_cli("--batch", bom, "--out-dir", clean_dir)
+        self.assertEqual(code, 0, msg=err)
+        for name in ("qr-001.png", "qr-002.png"):
+            self.assertEqual(
+                (Path(bom_dir) / name).read_bytes(),
+                (Path(clean_dir) / name).read_bytes(),
+                msg=f"{name} differs between BOM and clean batch files")
+
     def test_batch_oversize_line_names_its_line(self):
         batch = self._write_batch("hello\n" + "x" * 5000 + "\nworld\n")
         out_dir = str(self.dir / "codes")
@@ -846,3 +870,172 @@ class GeoPayloadTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCalendarPayload(unittest.TestCase):
+    """--calendar SUMMARY --cal-start DT [--cal-end DT] ... (v1.10.0)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.logo = self.dir / "logo.png"
+        _make_logo(self.logo)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_minimal_event(self):
+        self.assertEqual(
+            qg.build_calendar_payload("Team standup", "2026-12-25T10:00"),
+            "BEGIN:VCALENDAR\nVERSION:2.0\n"
+            "PRODID:-//qr-code-generator//EN\nBEGIN:VEVENT\n"
+            "DTSTART:20261225T100000\nSUMMARY:Team standup\n"
+            "END:VEVENT\nEND:VCALENDAR")
+
+    def test_full_event(self):
+        payload = qg.build_calendar_payload(
+            "Team standup", "2026-12-25T10:00", end="2026-12-25T10:30",
+            location="Room 3", description="Weekly sync, bring notes")
+        self.assertIn("DTSTART:20261225T100000\n", payload)
+        self.assertIn("DTEND:20261225T103000\n", payload)
+        self.assertIn("SUMMARY:Team standup\n", payload)
+        self.assertIn("LOCATION:Room 3\n", payload)
+        self.assertIn("DESCRIPTION:Weekly sync\\, bring notes\n", payload)
+        self.assertTrue(payload.startswith("BEGIN:VCALENDAR\nVERSION:2.0\n"))
+        self.assertTrue(payload.endswith("END:VEVENT\nEND:VCALENDAR"))
+
+    def test_datetime_forms(self):
+        # Space instead of T, seconds, and a bare date (midnight).
+        self.assertIn("DTSTART:20261225T100000\n",
+                      qg.build_calendar_payload("E", "2026-12-25 10:00"))
+        self.assertIn("DTSTART:20261225T100530\n",
+                      qg.build_calendar_payload("E", "2026-12-25T10:05:30"))
+        self.assertIn("DTSTART:20261225T000000\n",
+                      qg.build_calendar_payload("E", "2026-12-25"))
+
+    def test_values_are_ical_escaped(self):
+        payload = qg.build_calendar_payload(
+            "Party; bring cake, hats", "2026-12-25T10:00",
+            location="Café; back room", description="Line one\nLine two")
+        self.assertIn("SUMMARY:Party\\; bring cake\\, hats\n", payload)
+        self.assertIn("LOCATION:Café\\; back room\n", payload)
+        self.assertIn("DESCRIPTION:Line one\\nLine two\n", payload)
+
+    def test_missing_start_rejected(self):
+        with self.assertRaisesRegex(ValueError, "--cal-start is required"):
+            qg.build_calendar_payload("Event", None)
+
+    def test_bad_datetimes_rejected(self):
+        for bad in ("tomorrow", "2026-13-25T10:00", "2026-12-25T25:00",
+                    "2026-02-30T10:00", "2026-12-25T10:00Z", "10:00",
+                    "2026/12/25 10:00", ""):
+            with self.subTest(start=bad):
+                with self.assertRaisesRegex(ValueError, "--cal-start"):
+                    qg.build_calendar_payload("Event", bad)
+        with self.assertRaisesRegex(ValueError, "--cal-end"):
+            qg.build_calendar_payload("Event", "2026-12-25T10:00",
+                                      end="not-a-date")
+
+    def test_end_must_be_after_start(self):
+        for bad_end in ("2026-12-25T10:00", "2026-12-25T09:59",
+                        "2026-12-24T10:00"):
+            with self.subTest(end=bad_end):
+                with self.assertRaisesRegex(ValueError, "must be after"):
+                    qg.build_calendar_payload("Event", "2026-12-25T10:00",
+                                              end=bad_end)
+
+    def test_empty_summary_rejected(self):
+        for bad in ("", "   "):
+            with self.assertRaisesRegex(ValueError, "must not be empty"):
+                qg.build_calendar_payload(bad, "2026-12-25T10:00")
+
+    def test_control_chars_rejected(self):
+        with self.assertRaisesRegex(ValueError, "control"):
+            qg.build_calendar_payload("Event\x01", "2026-12-25T10:00")
+        with self.assertRaisesRegex(ValueError, "control"):
+            qg.build_calendar_payload("Event", "2026-12-25T10:00",
+                                      location="Room\x7f")
+
+    def test_cli_calendar_end_to_end(self):
+        out = str(self.dir / "standup.png")
+        code, stdout, err = run_cli(
+            "--calendar", "Team standup",
+            "--cal-start", "2026-12-25T10:00",
+            "--cal-end", "2026-12-25T10:30",
+            "--cal-location", "Room 3",
+            "--cal-description", "Weekly sync",
+            "--out", out)
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("QR code written", stdout)
+        with Image.open(out) as img:
+            img.verify()
+
+    def test_cli_calendar_composes_with_svg_ec_and_colours(self):
+        out = str(self.dir / "event.svg")
+        code, stdout, err = run_cli(
+            "--calendar", "Launch day",
+            "--cal-start", "2026-12-25 09:00",
+            "--format", "svg", "--error-correction", "H",
+            "--fill-color", "#1a2b3c", "--back-color", "#f5f0e6",
+            "--out", out)
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("QR code written", stdout)
+        text = Path(out).read_text(encoding="utf-8").lower()
+        self.assertIn("<svg", text)
+        self.assertIn("#1a2b3c", text)
+        self.assertIn("#f5f0e6", text)
+
+    def test_cli_calendar_with_logo(self):
+        out = str(self.dir / "event-logo.png")
+        code, stdout, err = run_cli(
+            "--calendar", "Launch day",
+            "--cal-start", "2026-12-25T09:00",
+            "--logo", str(self.logo), "--out", out)
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("raised to H", err)
+        with Image.open(out) as img:
+            img.verify()
+
+    def test_cli_calendar_bad_input_exits_2(self):
+        # Bad calendar input is an argument error (exit 2), not a
+        # payload error (exit 1).
+        cases = [
+            (["--calendar", "Event"], "missing --cal-start"),
+            (["--calendar", "Event", "--cal-start", "tomorrow"],
+             "unparseable --cal-start"),
+            (["--calendar", "Event", "--cal-start", "2026-12-25T10:00",
+              "--cal-end", "2026-12-25T09:00"], "end before start"),
+            (["--calendar", "   ", "--cal-start", "2026-12-25T10:00"],
+             "empty summary"),
+        ]
+        for extra, what in cases:
+            with self.subTest(what=what):
+                code, _, err = run_cli(
+                    *extra, "--out", str(self.dir / "x.png"))
+                self.assertEqual(code, 2, msg=err)
+                self.assertIn("error:", err)
+                self.assertFalse((self.dir / "x.png").exists())
+
+    def test_cli_cal_flags_need_calendar(self):
+        for extra in (["--cal-start", "2026-12-25T10:00"],
+                      ["--cal-end", "2026-12-25T10:00"],
+                      ["--cal-location", "Room 3"],
+                      ["--cal-description", "Notes"]):
+            code, _, err = run_cli("--text", "hi", *extra,
+                                   "--out", str(self.dir / "x.png"))
+            self.assertEqual(code, 2, msg=err)
+            self.assertIn("only apply with --calendar", err)
+
+    def test_cli_calendar_conflicts_with_text_and_batch(self):
+        code, _, err = run_cli("--calendar", "Event",
+                               "--cal-start", "2026-12-25T10:00",
+                               "--text", "hi",
+                               "--out", str(self.dir / "x.png"))
+        self.assertEqual(code, 2, msg=err)
+        batch = self.dir / "payloads.txt"
+        batch.write_text("hello\n", encoding="utf-8")
+        code, _, err = run_cli("--batch", str(batch),
+                               "--calendar", "Event",
+                               "--cal-start", "2026-12-25T10:00")
+        self.assertEqual(code, 2)
+        self.assertIn("cannot be combined", err)

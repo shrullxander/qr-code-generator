@@ -10,6 +10,7 @@ Usage:
     python qr_generator.py --geo "37.7749,-122.4194" --out sf.png
     python qr_generator.py --geo "37.7749,-122.4194" --geo-label "San Francisco" --out sf.png
     python qr_generator.py --vcard "Ada Lovelace" --vcard-phone "+44 20 7946 0958" --vcard-email ada@example.com --vcard-org "Analytical Engines" --out ada.png
+    python qr_generator.py --calendar "Team standup" --cal-start 2026-12-25T10:00 --cal-end 2026-12-25T10:30 --cal-location "Room 3" --out standup.png
     python qr_generator.py --text "Hello, world!" --format svg --out hello.svg
     python qr_generator.py --url https://example.com --error-correction H --out sturdy.png
     python qr_generator.py --text "Hello, world!" --ec h --out hello.png  # --ec, lowercase ok
@@ -28,6 +29,7 @@ import argparse
 import os
 import re
 import sys
+from datetime import datetime
 from urllib.parse import quote
 
 import qrcode
@@ -36,7 +38,7 @@ from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, 
 from qrcode.exceptions import DataOverflowError
 from qrcode.image.svg import SvgImage
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 
 ERROR_CORRECTION_LEVELS = {
     "L": ERROR_CORRECT_L,  # ~7% of codewords can be restored
@@ -354,6 +356,102 @@ def build_vcard_payload(name: str, phones: list[str] | None = None,
     return "\n".join(lines)
 
 
+# Datetimes for --calendar: "2026-12-25T10:00", with a space instead
+# of "T", with optional seconds, or a bare date (midnight). No timezone
+# suffix: the event is floating local time, as most phone calendars
+# import it, and silently dropping a "Z" would change its meaning.
+_CAL_DATETIME_FORMATS = (
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%dT%H:%M",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%d",
+)
+
+
+def _parse_calendar_datetime(value: str, flag: str) -> datetime:
+    """Parse a --cal-start/--cal-end value; raise ValueError naming *flag*.
+
+    datetime.strptime rejects impossible dates (month 13, 25:00, 30 Feb)
+    on its own, so a bad value fails here with a plain-language message
+    instead of landing verbatim in the payload.
+    """
+    for fmt in _CAL_DATETIME_FORMATS:
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    raise ValueError(
+        f"{flag} must be a date/time like 2026-12-25T10:00 "
+        f"(got {value!r}); accepted forms: YYYY-MM-DDTHH:MM, "
+        "YYYY-MM-DD HH:MM, with optional :SS, or YYYY-MM-DD"
+    )
+
+
+def escape_ical_text(value: str) -> str:
+    """Escape an iCalendar TEXT value: backslash, newline, ';' and ','.
+
+    A newline becomes the two characters ``\\n`` (the iCalendar line
+    escape), so a multi-line description stays one property line. Other
+    control characters have no iCalendar escape and are rejected by
+    build_calendar_payload, not silently dropped here.
+    """
+    return (
+        value.replace("\\", "\\\\")
+        .replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+    )
+
+
+def build_calendar_payload(summary: str, start: str | None,
+                           end: str | None = None,
+                           location: str | None = None,
+                           description: str | None = None) -> str:
+    """Build a VCALENDAR/VEVENT payload for a calendar-event QR code.
+
+    Phones offer to add the event straight to the calendar: ``DTSTART``
+    is required, ``DTEND`` must be after it when given, and SUMMARY,
+    LOCATION and DESCRIPTION are iCalendar-escaped text. A bare date
+    for --cal-start means midnight; times are floating local time (no
+    timezone suffix is accepted, so none can be silently dropped).
+    """
+    summary = (summary or "").strip()
+    if not summary:
+        raise ValueError("--calendar summary must not be empty")
+    if start is None:
+        raise ValueError("--cal-start is required with --calendar")
+    start_dt = _parse_calendar_datetime(start, "--cal-start")
+    end_dt = None
+    if end is not None:
+        end_dt = _parse_calendar_datetime(end, "--cal-end")
+        if end_dt <= start_dt:
+            raise ValueError(
+                "--cal-end must be after --cal-start "
+                f"(got start {start!r}, end {end!r})"
+            )
+    for flag, value in (("--calendar", summary),
+                        ("--cal-location", location),
+                        ("--cal-description", description)):
+        if value is None:
+            continue
+        escaped = escape_ical_text(value)
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in escaped):
+            raise ValueError(f"{flag} must not contain control characters")
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0",
+             "PRODID:-//qr-code-generator//EN", "BEGIN:VEVENT",
+             f"DTSTART:{start_dt.strftime('%Y%m%dT%H%M%S')}"]
+    if end_dt is not None:
+        lines.append(f"DTEND:{end_dt.strftime('%Y%m%dT%H%M%S')}")
+    lines.append(f"SUMMARY:{escape_ical_text(summary)}")
+    if location:
+        lines.append(f"LOCATION:{escape_ical_text(location)}")
+    if description:
+        lines.append(f"DESCRIPTION:{escape_ical_text(description)}")
+    lines += ["END:VEVENT", "END:VCALENDAR"]
+    return "\n".join(lines)
+
+
 def normalise_url(url: str) -> str:
     """Ensure a URL carries a scheme so scanners open it as a web link.
 
@@ -405,7 +503,7 @@ def normalise_url(url: str) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="qr_generator.py",
-        description="Generate a QR code PNG or SVG from text, a URL, WiFi credentials, an email address, an SMS number, a map location, or a vCard contact.",
+        description="Generate a QR code PNG or SVG from text, a URL, WiFi credentials, an email address, an SMS number, a map location, a vCard contact, or a calendar event.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
@@ -428,11 +526,17 @@ def build_parser() -> argparse.ArgumentParser:
                              "straight into the phone's contacts; add "
                              "details with --vcard-phone/--vcard-email/ "
                              "--vcard-org/--vcard-title/--vcard-url)")
+    source.add_argument("--calendar", metavar="SUMMARY",
+                        help="event title to encode as a calendar event "
+                             "(scanning offers to add it to the phone's "
+                             "calendar; --cal-start is required, add an "
+                             "end time and details with --cal-end/ "
+                             "--cal-location/--cal-description)")
     parser.add_argument("--batch", metavar="FILE", default=None,
                         help="batch mode: read one payload per line from "
                              "FILE (blank lines and #-comments skipped) and "
                              "write one QR code per line into --out-dir; "
-                             "cannot be combined with --text/--url/--wifi/--email/--sms/--vcard "
+                             "cannot be combined with --text/--url/--wifi/--email/--sms/--geo/--vcard/--calendar "
                              "or --out")
     parser.add_argument("--out-dir", metavar="DIR", default=None,
                         help="output directory for --batch mode "
@@ -469,6 +573,17 @@ def build_parser() -> argparse.ArgumentParser:
                         help="job title for --vcard")
     parser.add_argument("--vcard-url", metavar="URL", default=None,
                         help="website for --vcard (kept verbatim)")
+    parser.add_argument("--cal-start", metavar="DATETIME", default=None,
+                        help="start date/time for --calendar, e.g. "
+                             "2026-12-25T10:00 (a space may replace the T; "
+                             "seconds optional; a bare date means midnight)")
+    parser.add_argument("--cal-end", metavar="DATETIME", default=None,
+                        help="end date/time for --calendar (same format; "
+                             "must be after --cal-start)")
+    parser.add_argument("--cal-location", metavar="TEXT", default=None,
+                        help="location for --calendar")
+    parser.add_argument("--cal-description", metavar="TEXT", default=None,
+                        help="description for --calendar")
     parser.add_argument("--out", metavar="PATH", default=None,
                         help="output path (default: qr.png; extension is adjusted to "
                              "match --format when it does not already); "
@@ -529,6 +644,11 @@ def resolve_payload(args: argparse.Namespace) -> str:
                                    org=args.vcard_org,
                                    title=args.vcard_title,
                                    url=args.vcard_url)
+    if args.calendar is not None:
+        return build_calendar_payload(args.calendar, args.cal_start,
+                                      end=args.cal_end,
+                                      location=args.cal_location,
+                                      description=args.cal_description)
     # --wifi
     return build_wifi_payload(args.wifi, args.password, args.auth or "WPA")
 
@@ -700,12 +820,15 @@ def run_batch(batch_path: str, out_dir: str, box_size: int, border: int,
     every other line is stripped and becomes one QR code named
     ``qr-001.png``, ``qr-002.png``, ... inside *out_dir* (created if
     needed; numbering is zero-padded to the number of payloads).
+    The file is read as UTF-8 with a BOM stripped (``utf-8-sig``), so a
+    file saved by an editor that writes a byte-order mark does not
+    smuggle U+FEFF into the first payload.
     --format/--box-size/--border/--error-correction/--logo apply to
     every code. Stops at the first line that fails, naming its line
     number; codes already written stay on disk. Returns an exit code.
     """
     try:
-        with open(batch_path, encoding="utf-8") as f:
+        with open(batch_path, encoding="utf-8-sig") as f:
             raw_lines = f.read().splitlines()
     except FileNotFoundError:
         print(f"error: batch file not found: {batch_path}", file=sys.stderr)
@@ -767,18 +890,19 @@ def main(argv: list[str] | None = None) -> int:
     has_source = (args.text is not None or args.url is not None
                   or args.wifi is not None or args.email is not None
                   or args.sms is not None
-                  or args.geo is not None or args.vcard is not None)
+                  or args.geo is not None or args.vcard is not None
+                  or args.calendar is not None)
     if args.batch is not None:
         if has_source:
             print("error: --batch cannot be combined with "
-                  "--text/--url/--wifi/--email/--sms/--geo/--vcard", file=sys.stderr)
+                  "--text/--url/--wifi/--email/--sms/--geo/--vcard/--calendar", file=sys.stderr)
             return 2
         if args.out is not None:
             print("error: --batch writes into a directory; use --out-dir "
                   "instead of --out", file=sys.stderr)
             return 2
     elif not has_source:
-        print("error: one of --text, --url, --wifi, --email, --sms, --geo, --vcard or "
+        print("error: one of --text, --url, --wifi, --email, --sms, --geo, --vcard, --calendar or "
               "--batch is required",
               file=sys.stderr)
         return 2
@@ -814,6 +938,14 @@ def main(argv: list[str] | None = None) -> int:
               "--vcard-title/--vcard-url only apply with --vcard",
               file=sys.stderr)
         return 2
+    if args.calendar is None and (args.cal_start is not None
+                                  or args.cal_end is not None
+                                  or args.cal_location is not None
+                                  or args.cal_description is not None):
+        print("error: --cal-start/--cal-end/--cal-location/"
+              "--cal-description only apply with --calendar",
+              file=sys.stderr)
+        return 2
     error_correction, raised = resolve_error_correction(
         args.error_correction, args.logo is not None)
     if raised:
@@ -842,6 +974,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         payload = resolve_payload(args)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        # A bad --calendar input (missing/unparseable --cal-start, an
+        # end before the start, ...) is an argument error, exit 2 like
+        # the other --cal-* misuse errors above; other payload errors
+        # keep their existing exit 1.
+        return 2 if args.calendar is not None else 1
+    try:
         version, out_path, size = generate_qr(
             payload, args.out or "qr.png", args.box_size, args.border,
             error_correction, args.format,
