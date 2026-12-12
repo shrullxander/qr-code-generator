@@ -17,6 +17,7 @@ Usage:
     python qr_generator.py --text "Hello, world!" --logo logo.png --out branded.png
     python qr_generator.py --url https://example.com --logo logo.png --logo-size 25 --out site.png
     python qr_generator.py --text "Hello, world!" --fill-color "#1a2b3c" --back-color "#f5f0e6" --out navy.png
+    python qr_generator.py --text "Hello, world!" --quiet-zone 8 --out padded.png
     python qr_generator.py --batch payloads.txt --out-dir codes/
     python qr_generator.py --batch payloads.txt --format svg --out-dir codes/
 
@@ -38,7 +39,15 @@ from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, 
 from qrcode.exceptions import DataOverflowError
 from qrcode.image.svg import SvgImage
 
-__version__ = "1.10.0"
+__version__ = "1.11.0"
+
+# Quiet-zone (margin) width around the code, in modules. The QR spec
+# recommends 4; 0 is allowed for tight layouts (the surrounding page
+# then has to supply the margin), and 32 is a generous ceiling — a
+# wider margin than the smallest code itself is never useful and an
+# unbounded value would just allocate a huge image.
+DEFAULT_QUIET_ZONE = 4
+MAX_QUIET_ZONE = 32
 
 ERROR_CORRECTION_LEVELS = {
     "L": ERROR_CORRECT_L,  # ~7% of codewords can be restored
@@ -83,6 +92,67 @@ def validate_color(value: str, flag: str) -> str:
             f"colour name like 'red' (got {value!r})"
         ) from None
     return value
+
+
+def _color_rgb(value: str) -> tuple[int, int, int]:
+    """Normalise a validated colour to an (r, g, b) tuple, so
+    equivalent spellings ("white", "#fff", "#ffffff") compare equal."""
+    if _HEX_COLOR_RE.match(value):
+        digits = value[1:]
+        if len(digits) == 3:
+            digits = "".join(ch * 2 for ch in digits)
+        return (int(digits[0:2], 16), int(digits[2:4], 16),
+                int(digits[4:6], 16))
+    return ImageColor.getrgb(value)[:3]
+
+
+def validate_colors(fill_color: str, back_color: str) -> None:
+    """Validate the colour pair: each colour on its own, and that the
+    two actually differ. Identical fill/background colours (including
+    equivalent spellings like "white" vs "#fff") used to render a
+    solid, invisible, unscannable square with no error."""
+    validate_color(fill_color, "--fill-color")
+    validate_color(back_color, "--back-color")
+    if _color_rgb(fill_color) == _color_rgb(back_color):
+        raise ValueError(
+            f"--fill-color and --back-color must differ (both are "
+            f"{fill_color!r} / {back_color!r}); identical colours "
+            "produce an invisible, unscannable code"
+        )
+
+
+def validate_quiet_zone(value: int) -> int:
+    """Check a quiet-zone width; return it unchanged.
+
+    0..MAX_QUIET_ZONE modules (the QR spec recommends 4). Raises
+    ValueError naming both spellings of the flag.
+    """
+    if not 0 <= value <= MAX_QUIET_ZONE:
+        raise ValueError(
+            f"--quiet-zone/--border must be between 0 and "
+            f"{MAX_QUIET_ZONE} modules (got {value}); the QR spec "
+            "recommends 4"
+        )
+    return value
+
+
+def resolve_quiet_zone(border: int | None,
+                       quiet_zone: int | None) -> int:
+    """Effective quiet-zone width from --border / --quiet-zone.
+
+    The two flags are spellings of the same setting: either may be
+    given, both may be given if they agree, and neither means the
+    default of 4 modules (the pre---quiet-zone behaviour).
+    """
+    if border is not None and quiet_zone is not None and border != quiet_zone:
+        raise ValueError(
+            f"--quiet-zone {quiet_zone} and --border {border} disagree; "
+            "they set the same margin — pass only one"
+        )
+    value = quiet_zone if quiet_zone is not None else border
+    if value is None:
+        value = DEFAULT_QUIET_ZONE
+    return validate_quiet_zone(value)
 
 
 # WPA passphrases are 8-63 ASCII characters. A WEP key is 5 or 13 ASCII
@@ -597,8 +667,15 @@ def build_parser() -> argparse.ArgumentParser:
                         type=int, default=10,
                         help="pixels per QR module for PNG output (default: 10; "
                              "ignored for SVG, which scales freely)")
-    parser.add_argument("--border", metavar="MODULES", type=int, default=4,
-                        help="quiet-zone width in modules, minimum 4 recommended (default: 4)")
+    parser.add_argument("--border", metavar="MODULES", type=int, default=None,
+                        help="quiet-zone (margin) width in modules, 0-32, "
+                             "4 recommended (default: 4; same setting as "
+                             "--quiet-zone)")
+    parser.add_argument("--quiet-zone", metavar="MODULES", type=int, default=None,
+                        help="quiet-zone (margin) width around the code in "
+                             "modules, 0-32, 4 recommended (default: 4; "
+                             "same setting as --border — passing both is "
+                             "an error unless they agree)")
     parser.add_argument("--error-correction", "--ec", metavar="LEVEL", default="M",
                         type=str.upper, choices=list(ERROR_CORRECTION_LEVELS),
                         help="error correction level: L, M, Q or H "
@@ -730,21 +807,24 @@ def generate_qr(payload: str, out_path: str, box_size: int, border: int,
                 logo_path: str | None = None,
                 logo_size_pct: int = 20,
                 fill_color: str = "black",
-                back_color: str = "white") -> tuple[int, str, str]:
+                back_color: str = "white",
+                quiet_zone: int | None = None) -> tuple[int, str, str]:
     """Render *payload* as a QR code in PNG or SVG format.
 
     Returns ``(version, resolved_output_path, size_description)`` where the
     size is ``"<px>x<px> px"`` for PNG and ``"<n>x<n> modules"`` for SVG.
     ``fill_color``/``back_color`` are a hex colour (``#RGB``/``#RRGGBB``)
-    or a colour name Pillow knows; both are validated here so a bad
-    colour fails before any file is written.
+    or a colour name Pillow knows; both are validated here (including
+    that they differ) so a bad colour fails before any file is written.
+    ``quiet_zone`` is the margin width in modules (0-32); when given it
+    takes precedence over the legacy ``border`` argument, which is the
+    same setting under its old name.
     """
     if box_size < 1:
         raise ValueError("--box-size/--size must be at least 1")
-    if border < 0:
-        raise ValueError("--border must be 0 or greater")
-    validate_color(fill_color, "--fill-color")
-    validate_color(back_color, "--back-color")
+    border = validate_quiet_zone(
+        quiet_zone if quiet_zone is not None else border)
+    validate_colors(fill_color, back_color)
     if not 5 <= logo_size_pct <= 30:
         # Validated here, not only inside apply_logo(): without a logo
         # the check never ran, so `--logo-size 31` on its own was
@@ -813,7 +893,8 @@ def run_batch(batch_path: str, out_dir: str, box_size: int, border: int,
               logo_path: str | None = None,
               logo_size_pct: int = 20,
               fill_color: str = "black",
-              back_color: str = "white") -> int:
+              back_color: str = "white",
+              quiet_zone: int | None = None) -> int:
     """Batch mode: one QR code per payload line in *batch_path*.
 
     Blank lines and lines starting with ``#`` (comments) are skipped;
@@ -823,8 +904,8 @@ def run_batch(batch_path: str, out_dir: str, box_size: int, border: int,
     The file is read as UTF-8 with a BOM stripped (``utf-8-sig``), so a
     file saved by an editor that writes a byte-order mark does not
     smuggle U+FEFF into the first payload.
-    --format/--box-size/--border/--error-correction/--logo apply to
-    every code. Stops at the first line that fails, naming its line
+    --format/--box-size/--border/--quiet-zone/--error-correction/--logo
+    apply to every code. Stops at the first line that fails, naming its line
     number; codes already written stay on disk. Returns an exit code.
     """
     try:
@@ -869,7 +950,8 @@ def run_batch(batch_path: str, out_dir: str, box_size: int, border: int,
             version, resolved, size = generate_qr(
                 payload, out_path, box_size, border, error_correction, fmt,
                 logo_path=logo_path, logo_size_pct=logo_size_pct,
-                fill_color=fill_color, back_color=back_color)
+                fill_color=fill_color, back_color=back_color,
+                quiet_zone=quiet_zone)
         except ValueError as exc:
             print(f"error: line {lineno}: {exc}", file=sys.stderr)
             return 1
@@ -946,21 +1028,33 @@ def main(argv: list[str] | None = None) -> int:
               "--cal-description only apply with --calendar",
               file=sys.stderr)
         return 2
+    if (args.border is not None and args.quiet_zone is not None
+            and args.border != args.quiet_zone):
+        # --border and --quiet-zone are the same margin under two
+        # names; disagreeing values are a usage error, not a coin flip.
+        print(f"error: --quiet-zone {args.quiet_zone} and --border "
+              f"{args.border} disagree; they set the same margin — "
+              "pass only one", file=sys.stderr)
+        return 2
+    try:
+        quiet_zone = resolve_quiet_zone(args.border, args.quiet_zone)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     error_correction, raised = resolve_error_correction(
         args.error_correction, args.logo is not None)
     if raised:
         print("note: logo overlay covers part of the code — error "
               "correction raised to H so it still scans", file=sys.stderr)
     try:
-        validate_color(args.fill_color, "--fill-color")
-        validate_color(args.back_color, "--back-color")
+        validate_colors(args.fill_color, args.back_color)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     if args.batch is not None:
         return run_batch(args.batch, args.out_dir or "qr-batch",
                          args.box_size,
-                         args.border, error_correction, args.format,
+                         quiet_zone, error_correction, args.format,
                          logo_path=args.logo,
                          logo_size_pct=args.logo_size,
                          fill_color=args.fill_color,
@@ -983,7 +1077,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2 if args.calendar is not None else 1
     try:
         version, out_path, size = generate_qr(
-            payload, args.out or "qr.png", args.box_size, args.border,
+            payload, args.out or "qr.png", args.box_size, quiet_zone,
             error_correction, args.format,
             logo_path=args.logo, logo_size_pct=args.logo_size,
             fill_color=args.fill_color, back_color=args.back_color,

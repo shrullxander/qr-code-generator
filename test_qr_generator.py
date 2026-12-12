@@ -1039,3 +1039,190 @@ class TestCalendarPayload(unittest.TestCase):
                                "--cal-start", "2026-12-25T10:00")
         self.assertEqual(code, 2)
         self.assertIn("cannot be combined", err)
+
+
+class TestQuietZone(unittest.TestCase):
+    """--quiet-zone MODULES (v1.11.0): margin width around the code.
+
+    Same setting as the older --border; default stays 4 modules.
+    "hello" is a version-1 code (21 modules), so at the default
+    box size 10 the PNG side is (21 + 2*quiet_zone) * 10 px.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.logo = self.dir / "logo.png"
+        _make_logo(self.logo)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_resolve_quiet_zone(self):
+        self.assertEqual(qg.resolve_quiet_zone(None, None), 4)
+        self.assertEqual(qg.resolve_quiet_zone(2, None), 2)
+        self.assertEqual(qg.resolve_quiet_zone(None, 8), 8)
+        self.assertEqual(qg.resolve_quiet_zone(8, 8), 8)
+        self.assertEqual(qg.resolve_quiet_zone(None, 0), 0)
+        self.assertEqual(qg.resolve_quiet_zone(None, 32), 32)
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            qg.resolve_quiet_zone(2, 8)
+        for bad in (-1, 33, 1000):
+            with self.assertRaisesRegex(ValueError, "between 0 and 32"):
+                qg.resolve_quiet_zone(None, bad)
+
+    def test_default_unchanged_and_matches_border_4(self):
+        # No flag, --quiet-zone 4 and --border 4 must all produce the
+        # exact same file as before --quiet-zone existed.
+        outputs = []
+        for name, extra in (("default.png", []),
+                            ("qz4.png", ["--quiet-zone", "4"]),
+                            ("border4.png", ["--border", "4"])):
+            out = str(self.dir / name)
+            code, _, err = run_cli("--text", "hello", *extra, "--out", out)
+            self.assertEqual(code, 0, msg=err)
+            outputs.append(Path(out).read_bytes())
+        self.assertEqual(outputs[0], outputs[1])
+        self.assertEqual(outputs[0], outputs[2])
+        with Image.open(self.dir / "default.png") as img:
+            self.assertEqual(img.size, (290, 290))
+
+    def test_png_quiet_zone_widths(self):
+        for qz, side in ((0, 210), (2, 250), (8, 370), (32, 850)):
+            out = str(self.dir / f"qz{qz}.png")
+            code, stdout, err = run_cli(
+                "--text", "hello", "--quiet-zone", str(qz), "--out", out)
+            self.assertEqual(code, 0, msg=err)
+            self.assertIn(f"{side}x{side} px", stdout)
+            with Image.open(out) as img:
+                self.assertEqual(img.size, (side, side))
+        # The finder pattern starts after the margin: with qz=8 the
+        # corner is background and the first dark module sits at 8*10.
+        img = Image.open(self.dir / "qz8.png").convert("RGB")
+        self.assertEqual(img.getpixel((5, 5)), (255, 255, 255))
+        self.assertEqual(img.getpixel((85, 85)), (0, 0, 0))
+        # With qz=0 the finder pattern touches the edge.
+        img = Image.open(self.dir / "qz0.png").convert("RGB")
+        self.assertEqual(img.getpixel((5, 5)), (0, 0, 0))
+
+    def test_svg_quiet_zone(self):
+        out = str(self.dir / "qz8.svg")
+        version, path, size = qg.generate_qr(
+            "hello", out, 10, 4, "M", "svg", quiet_zone=8)
+        self.assertEqual(size, "37x37 modules")  # 21 + 2*8
+        self.assertIn("<svg", Path(path).read_text(encoding="utf-8"))
+        code, stdout, err = run_cli(
+            "--text", "hello", "--quiet-zone", "0", "--format", "svg",
+            "--out", str(self.dir / "qz0.svg"))
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("21x21 modules", stdout)
+
+    def test_batch_quiet_zone(self):
+        batch = self.dir / "payloads.txt"
+        batch.write_text("hello\nworld\n", encoding="utf-8")
+        out_dir = str(self.dir / "codes")
+        code, _, err = run_cli("--batch", str(batch), "--out-dir", out_dir,
+                               "--quiet-zone", "0")
+        self.assertEqual(code, 0, msg=err)
+        for name in ("qr-001.png", "qr-002.png"):
+            with Image.open(Path(out_dir) / name) as img:
+                self.assertEqual(img.size, (210, 210))
+
+    def test_quiet_zone_with_logo(self):
+        out = str(self.dir / "branded.png")
+        code, _, err = run_cli(
+            "--text", "hello", "--quiet-zone", "8",
+            "--logo", str(self.logo), "--out", out)
+        self.assertEqual(code, 0, msg=err)
+        with Image.open(out) as img:
+            self.assertEqual(img.size, (370, 370))
+            centre = img.convert("RGB").getpixel((185, 185))
+        self.assertEqual(centre, (255, 0, 0))
+
+    def test_quiet_zone_range_validated(self):
+        for bad in ("-1", "33", "1000"):
+            out = self.dir / "x.png"
+            code, _, err = run_cli(
+                "--text", "hello", "--quiet-zone", bad, "--out", str(out))
+            self.assertEqual(code, 1, msg=err)
+            self.assertIn("--quiet-zone/--border must be between 0 and 32",
+                          err)
+            self.assertFalse(out.exists())
+        # --border gets the same ceiling (it was unbounded before).
+        code, _, err = run_cli(
+            "--text", "hello", "--border", "33",
+            "--out", str(self.dir / "x.png"))
+        self.assertEqual(code, 1, msg=err)
+        self.assertIn("between 0 and 32", err)
+        with self.assertRaisesRegex(ValueError, "between 0 and 32"):
+            qg.generate_qr("hello", str(self.dir / "x.png"), 10, 4, "M",
+                           quiet_zone=33)
+
+    def test_quiet_zone_and_border_must_agree(self):
+        code, _, err = run_cli(
+            "--text", "hello", "--border", "2", "--quiet-zone", "8",
+            "--out", str(self.dir / "x.png"))
+        self.assertEqual(code, 2, msg=err)
+        self.assertIn("disagree", err)
+        self.assertFalse((self.dir / "x.png").exists())
+        # Agreeing values are fine.
+        code, _, err = run_cli(
+            "--text", "hello", "--border", "8", "--quiet-zone", "8",
+            "--out", str(self.dir / "ok.png"))
+        self.assertEqual(code, 0, msg=err)
+        with Image.open(self.dir / "ok.png") as img:
+            self.assertEqual(img.size, (370, 370))
+
+
+class TestSameFillAndBackColor(unittest.TestCase):
+    """Regression (v1.11.0): identical --fill-color/--back-color used
+    to render a solid, invisible, unscannable square with exit 0 —
+    including equivalent spellings like "white" vs "#fff"."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_equivalent_spellings_rejected(self):
+        for fill, back in (("white", "#fff"), ("#ffffff", "white"),
+                           ("red", "#ff0000"), ("#abc", "#aabbcc"),
+                           ("black", "black")):
+            with self.subTest(fill=fill, back=back):
+                with self.assertRaisesRegex(ValueError, "must differ"):
+                    qg.validate_colors(fill, back)
+                with self.assertRaisesRegex(ValueError, "must differ"):
+                    qg.generate_qr("hello", str(self.dir / "x.png"),
+                                   10, 4, "M", fill_color=fill,
+                                   back_color=back)
+        self.assertFalse((self.dir / "x.png").exists())
+
+    def test_cli_same_colors_clean_error_no_file(self):
+        out = self.dir / "invisible.png"
+        code, _, err = run_cli(
+            "--text", "hello", "--fill-color", "white",
+            "--back-color", "#fff", "--out", str(out))
+        self.assertEqual(code, 1, msg=err)
+        self.assertIn("must differ", err)
+        self.assertFalse(out.exists())
+
+    def test_batch_same_colors_writes_nothing(self):
+        batch = self.dir / "payloads.txt"
+        batch.write_text("hello\nworld\n", encoding="utf-8")
+        out_dir = self.dir / "codes"
+        code, _, err = run_cli(
+            "--batch", str(batch), "--out-dir", str(out_dir),
+            "--fill-color", "#112233", "--back-color", "#112233")
+        self.assertEqual(code, 1, msg=err)
+        self.assertIn("must differ", err)
+        self.assertFalse(out_dir.exists() and list(out_dir.glob("*.png")))
+
+    def test_different_colors_still_ok(self):
+        qg.validate_colors("#1a2b3c", "#f5f0e6")
+        qg.validate_colors("black", "white")
+        code, _, err = run_cli(
+            "--text", "hello", "--fill-color", "#000",
+            "--back-color", "#fff", "--out", str(self.dir / "ok.png"))
+        self.assertEqual(code, 0, msg=err)

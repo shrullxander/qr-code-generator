@@ -59,6 +59,11 @@ python qr_generator.py --batch tables.txt --format svg --out-dir codes/
 # Custom colours — a hex colour (#RGB or #RRGGBB) or a colour name,
 # for the dark modules and the background (PNG and SVG)
 python qr_generator.py --text "Hello, world!" --fill-color "#1a2b3c" --back-color "#f5f0e6" --out navy.png
+
+# Quiet zone — margin width around the code, in modules (0-32, default 4;
+# --border is the same setting under its older name)
+python qr_generator.py --text "Hello, world!" --quiet-zone 8 --out padded.png
+python qr_generator.py --text "Hello, world!" --quiet-zone 0 --out tight.png
 ```
 
 > If the `--out` name ends in `.png` but you asked for SVG (or vice versa),
@@ -96,12 +101,13 @@ python qr_generator.py --text "Hello, world!" --fill-color "#1a2b3c" --back-colo
 | `--format {png,svg}` | Output format: `png` (raster) or `svg` (vector) | `png` |
 | `--svg` | Shorthand for `--format svg` | — |
 | `--box-size, --size PX` | Pixels per QR module (PNG only; SVG scales freely) | `10` |
-| `--border MODULES` | Quiet-zone width in modules | `4` |
+| `--quiet-zone MODULES` | Quiet-zone (margin) width around the code in modules (0–32; the QR spec recommends 4). Applies to PNG, SVG, batch and logo output | `4` |
+| `--border MODULES` | Same setting as `--quiet-zone` (older name; passing both is an error unless they agree) | `4` |
 | `--error-correction, --ec {L,M,Q,H}` | Error correction level (L ~7%, M ~15%, Q ~25%, H ~30%); lowercase accepted | `M` |
 | `--logo FILE` | Image file to overlay at the centre of the code (PNG only) | — |
 | `--logo-size PCT` | Logo size as a percentage of the code's side (5–30; validated even without `--logo`) | `20` |
-| `--fill-color COLOR` | Colour of the dark modules: a hex colour like `#1a2b3c` (or `#abc`) or a colour name like `red` | `black` |
-| `--back-color COLOR` | Background (quiet-zone) colour: a hex colour or a colour name | `white` |
+| `--fill-color COLOR` | Colour of the dark modules: a hex colour like `#1a2b3c` (or `#abc`) or a colour name like `red` (must differ from `--back-color`) | `black` |
+| `--back-color COLOR` | Background (quiet-zone) colour: a hex colour or a colour name (must differ from `--fill-color`) | `white` |
 | `--batch FILE` | Batch mode: one QR code per payload line of FILE (blank lines and `#`-comments skipped) into `--out-dir` | — |
 | `--out-dir DIR` | Output directory for `--batch` mode (created if needed) | `qr-batch` |
 | `--version` | Print version and exit | — |
@@ -131,6 +137,9 @@ python qr_generator.py --url https://example.com/menu --ec h --box-size 16 --out
 # Small code for a screen
 python qr_generator.py --text "Table 12" --box-size 6 --border 2 --out table12.png
 
+# Wide margin for a poster layout (quiet zone in modules)
+python qr_generator.py --url https://example.com/menu --quiet-zone 8 --out menu-padded.png
+
 # Crisp vector code for a poster or logo sheet (scales to any size)
 python qr_generator.py --url https://example.com/menu --error-correction H --svg --out menu.svg
 
@@ -155,9 +164,17 @@ python qr_generator.py --batch tables.txt --out-dir codes/
 - **SVG output is one `<rect>` per dark module** (via `qrcode`'s
   `SvgImage`), black on white. `--box-size` has no effect on SVG —
   the vector scales freely, so size it in your layout instead.
+- **Quiet zone.** `--quiet-zone` (alias `--border`) sets the margin
+  around the code in modules, 0–32, default 4 — for PNG, SVG, batch
+  and logo output alike. The QR spec recommends 4 modules; below that
+  the surrounding page or label has to supply the margin or scanners
+  may fail to find the code. Passing both flags with different values
+  is an error.
 - **Custom colours.** `--fill-color`/`--back-color` take a hex colour
   (`#RGB`/`#RRGGBB`) or a colour name for the dark modules and the
-  background, in PNG and SVG. A centre
+  background, in PNG and SVG. The two must differ — identical colours
+  (including equivalent spellings like `white` vs `#fff`) are rejected
+  instead of producing an invisible, unscannable square. A centre
   logo is supported with `--logo FILE` (PNG output only): the logo is
   scaled to 5–30% of the code's side (default 20%), pasted over a white
   backing, and error correction is raised to H automatically unless
@@ -216,6 +233,10 @@ python qr_generator.py --batch tables.txt --out-dir codes/
 
 ## Changelog
 
+- **v1.11.0** — `--quiet-zone MODULES` (margin width 0–32, default 4;
+  `--border` is the same setting and now shares the range check);
+  identical `--fill-color`/`--back-color` are rejected instead of
+  rendering an invisible code.
 - **v1.10.0** — `--calendar` (calendar-event QR codes: `--cal-start`,
   `--cal-end`, `--cal-location`, `--cal-description`); batch files with a
   UTF-8 BOM no longer corrupt the first payload.
