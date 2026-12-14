@@ -64,6 +64,17 @@ python qr_generator.py --text "Hello, world!" --fill-color "#1a2b3c" --back-colo
 # --border is the same setting under its older name)
 python qr_generator.py --text "Hello, world!" --quiet-zone 8 --out padded.png
 python qr_generator.py --text "Hello, world!" --quiet-zone 0 --out tight.png
+
+# QR version (code size 1-40) and error-correction boost (new in v1.12.0):
+# fix the size, and/or raise error correction to the highest level that
+# still fits in that same version instead of growing the code
+python qr_generator.py --text "Hello, world!" --qr-version 5 --out hello.png
+python qr_generator.py --url https://example.com --ecc-boost --out site.png
+
+# Rounded modules (new in v1.13.0): corner radius as a fraction of one
+# module, 0 = square (default), 0.5 = fully rounded; PNG and SVG
+python qr_generator.py --text "Hello, world!" --border-radius 0.5 --out rounded.png
+python qr_generator.py --text "Hello, world!" --border-radius 0.3 --format svg --out rounded.svg
 ```
 
 > If the `--out` name ends in `.png` but you asked for SVG (or vice versa),
@@ -100,12 +111,15 @@ python qr_generator.py --text "Hello, world!" --quiet-zone 0 --out tight.png
 | `--out PATH` | Output path (extension adjusted to match `--format`) | `qr.png` |
 | `--format {png,svg}` | Output format: `png` (raster) or `svg` (vector) | `png` |
 | `--svg` | Shorthand for `--format svg` | — |
-| `--box-size, --size PX` | Pixels per QR module (PNG only; SVG scales freely) | `10` |
+| `--box-size, --size PX` | Pixels per QR module (PNG only; SVG scales freely; PNG side capped at 10000 px) | `10` |
 | `--quiet-zone MODULES` | Quiet-zone (margin) width around the code in modules (0–32; the QR spec recommends 4). Applies to PNG, SVG, batch and logo output | `4` |
 | `--border MODULES` | Same setting as `--quiet-zone` (older name; passing both is an error unless they agree) | `4` |
 | `--error-correction, --ec {L,M,Q,H}` | Error correction level (L ~7%, M ~15%, Q ~25%, H ~30%); lowercase accepted | `M` |
+| `--qr-version N` | QR version (code size) 1–40, 21×21 to 177×177 modules; a version too small for the data at the chosen error correction is an error, not a silent resize (spelled `--qr-version` because `--version` prints this tool's version) | smallest that fits |
+| `--ecc-boost` | Raise error correction to the highest level that still fits in the same QR version (auto-selected or `--qr-version`) — more redundancy, same size; no-op when already H or nothing higher fits | off |
 | `--logo FILE` | Image file to overlay at the centre of the code (PNG only) | — |
 | `--logo-size PCT` | Logo size as a percentage of the code's side (5–30; validated even without `--logo`) | `20` |
+| `--border-radius FRACTION` | Corner radius of the dark modules as a fraction of one module, 0–0.5 (only exposed corners are rounded, so finder patterns keep their structure; applies to PNG, SVG and batch, composes with colours, quiet zone, box size and logo; not the margin — that is `--border`/`--quiet-zone`) | `0` (square) |
 | `--fill-color COLOR` | Colour of the dark modules: a hex colour like `#1a2b3c` (or `#abc`) or a colour name like `red` (must differ from `--back-color`) | `black` |
 | `--back-color COLOR` | Background (quiet-zone) colour: a hex colour or a colour name (must differ from `--fill-color`) | `white` |
 | `--batch FILE` | Batch mode: one QR code per payload line of FILE (blank lines and `#`-comments skipped) into `--out-dir` | — |
@@ -161,9 +175,24 @@ python qr_generator.py --batch tables.txt --out-dir codes/
 ## Honest limits
 
 - **PNG or SVG only.** No EPS, PDF, or other output formats.
-- **SVG output is one `<rect>` per dark module** (via `qrcode`'s
-  `SvgImage`), black on white. `--box-size` has no effect on SVG —
-  the vector scales freely, so size it in your layout instead.
+- **SVG output is one `<rect>` per dark module** (or one rounded
+  `<path>` with `--border-radius`), in module units with a `viewBox`,
+  so it scales cleanly. `--box-size` only sets the physical size
+  written into the file (10 = 1mm per module) — size it in your
+  layout instead.
+- **Rounded modules.** `--border-radius FRACTION` (new in v1.13.0)
+  rounds the corners of the dark modules, as a fraction of one
+  module: `0` (the default) is the classic square rendering, `0.5`
+  makes an isolated module a circle. Only *exposed* corners are
+  rounded — a corner touching a dark neighbour stays square — so
+  connected modules keep straight shared edges and the finder
+  patterns keep their structure; the code remains a valid QR code,
+  just with a softened outline. It works for PNG (antialiased) and
+  SVG, in batch mode, and composes with colours, `--quiet-zone`,
+  `--box-size` and `--logo`. Values outside 0–0.5 exit 2. At very
+  small `--box-size` values the rounding is sub-pixel, so use a
+  larger box size (and test-scan) for print. Note `--border` is the
+  quiet-zone margin, not this radius.
 - **Quiet zone.** `--quiet-zone` (alias `--border`) sets the margin
   around the code in modules, 0–32, default 4 — for PNG, SVG, batch
   and logo output alike. The QR spec recommends 4 modules; below that
@@ -172,7 +201,11 @@ python qr_generator.py --batch tables.txt --out-dir codes/
   is an error.
 - **Custom colours.** `--fill-color`/`--back-color` take a hex colour
   (`#RGB`/`#RRGGBB`) or a colour name for the dark modules and the
-  background, in PNG and SVG. The two must differ — identical colours
+  background, in PNG and SVG. (Fixed in v1.13.0: SVG colours used
+  to be written as invalid `fill_color=`/`back_color=` attributes on
+  the root element, so every SVG actually rendered black on
+  transparent whatever was asked for; the background is now a real
+  rect and the modules carry the fill.) The two must differ — identical colours
   (including equivalent spellings like `white` vs `#fff`) are rejected
   instead of producing an invisible, unscannable square. A centre
   logo is supported with `--logo FILE` (PNG output only): the logo is
@@ -181,6 +214,28 @@ python qr_generator.py --batch tables.txt --out-dir codes/
   already H — a logo covers part of the code, so the extra redundancy
   keeps it scannable. Keep the logo small (≤20%) for the most reliable
   scans, and test the result with a phone before printing.
+- **QR version and error-correction boost.** `--qr-version N`
+  (new in v1.12.0) fixes the code size at version 1–40 instead of
+  auto-selecting the smallest that fits — for layouts that need a
+  predictable module count. A version too small for the payload at
+  the chosen error-correction level is a clean error naming the
+  version (use a larger `--qr-version`, a lower
+  `--error-correction`, or shorten the input), never a silent
+  resize. `--ecc-boost` then raises error correction to the highest
+  level that still fits in that same version: e.g.
+  `--url https://example.com --ecc-boost` stays version 2 but goes
+  from M to Q (H would need version 3), reported with a note on
+  stderr. Boosting is a no-op when already H (including via
+  `--logo`, which raises to H itself) or when nothing higher fits,
+  and in `--batch` mode it is resolved per payload, so lines may end
+  up at different levels. A larger fixed version leaves more room,
+  so `--qr-version 10 --ecc-boost` reaches H for small payloads.
+- **PNG size is capped.** A PNG side over 10000×10000 px is refused
+  before rendering. Fixed in v1.12.0: `--box-size` had no upper
+  bound, so `--box-size 100000` tried to allocate a
+  ~2.9-million-pixel-side image and hung/OOMed instead of failing;
+  it now exits 1 naming the size it would have made. SVG output is
+  vector and unaffected (`--box-size` has no effect there).
 - **Data capacity is finite.** A QR code holds at most ~2,953 bytes of binary
   data (less at higher error-correction levels). Very long inputs fail with a
   clear error instead of producing a broken image.
@@ -233,6 +288,15 @@ python qr_generator.py --batch tables.txt --out-dir codes/
 
 ## Changelog
 
+- **v1.13.0** — `--border-radius FRACTION` (rounded dark modules,
+  0–0.5 of a module, exposed corners only, PNG and SVG); SVG
+  `--fill-color`/`--back-color` now actually render (they were
+  invalid attributes before, so SVGs were always black on
+  transparent).
+- **v1.12.0** — `--qr-version N` (fix QR size 1–40) and `--ecc-boost`
+  (highest error correction that fits in the same version); PNG side
+  capped at 10000 px so a huge `--box-size` fails cleanly instead of
+  hanging on a giant allocation.
 - **v1.11.0** — `--quiet-zone MODULES` (margin width 0–32, default 4;
   `--border` is the same setting and now shares the range check);
   identical `--fill-color`/`--back-color` are rejected instead of

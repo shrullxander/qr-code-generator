@@ -20,6 +20,10 @@ Usage:
     python qr_generator.py --text "Hello, world!" --quiet-zone 8 --out padded.png
     python qr_generator.py --batch payloads.txt --out-dir codes/
     python qr_generator.py --batch payloads.txt --format svg --out-dir codes/
+    python qr_generator.py --text "Hello, world!" --qr-version 5 --out hello.png
+    python qr_generator.py --url https://example.com --ecc-boost --out site.png
+    python qr_generator.py --text "Hello, world!" --border-radius 0.5 --out rounded.png
+    python qr_generator.py --text "Hello, world!" --border-radius 0.3 --format svg --out rounded.svg
 
 Requires Python 3.10+ and the packages in requirements.txt (qrcode, Pillow).
 """
@@ -27,6 +31,7 @@ Requires Python 3.10+ and the packages in requirements.txt (qrcode, Pillow).
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import sys
@@ -34,12 +39,11 @@ from datetime import datetime
 from urllib.parse import quote
 
 import qrcode
-from PIL import Image, ImageColor
+from PIL import Image, ImageColor, ImageDraw
 from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, ERROR_CORRECT_Q
 from qrcode.exceptions import DataOverflowError
-from qrcode.image.svg import SvgImage
 
-__version__ = "1.11.0"
+__version__ = "1.13.0"
 
 # Quiet-zone (margin) width around the code, in modules. The QR spec
 # recommends 4; 0 is allowed for tight layouts (the surrounding page
@@ -49,12 +53,30 @@ __version__ = "1.11.0"
 DEFAULT_QUIET_ZONE = 4
 MAX_QUIET_ZONE = 32
 
+# --border-radius is the corner radius of each dark module, as a
+# fraction of the module size: 0 (the default) is the classic square
+# module, 0.5 makes an isolated module a circle. Only corners where
+# both neighbouring modules are light are rounded, so connected
+# modules (the finder patterns included) keep their shared edges and
+# the code stays structurally intact.
+MAX_BORDER_RADIUS = 0.5
+
 ERROR_CORRECTION_LEVELS = {
     "L": ERROR_CORRECT_L,  # ~7% of codewords can be restored
     "M": ERROR_CORRECT_M,  # ~15% (default)
     "Q": ERROR_CORRECT_Q,  # ~25%
     "H": ERROR_CORRECT_H,  # ~30%
 }
+
+# Error-correction levels weakest to strongest, for --ecc-boost.
+ERROR_CORRECTION_ORDER = ("L", "M", "Q", "H")
+
+# Largest PNG side this tool will render, in pixels. --box-size used
+# to be unbounded above, so --box-size 100000 tried to allocate a
+# ~2.9-million-pixel-side image and hung/OOMed instead of failing.
+# 10000x10000 is already far beyond print needs (a version-40 code at
+# box-size 40); SVG output is vector and has no such cap.
+MAX_PNG_SIDE = 10000
 
 AUTH_TYPES = ("WPA", "WEP", "NOPASS")
 
@@ -680,6 +702,21 @@ def build_parser() -> argparse.ArgumentParser:
                         type=str.upper, choices=list(ERROR_CORRECTION_LEVELS),
                         help="error correction level: L, M, Q or H "
                              "(default: M; lowercase accepted)")
+    parser.add_argument("--qr-version", metavar="N", type=int, default=None,
+                        help="QR version (code size) 1-40, from 21x21 to "
+                             "177x177 modules (default: smallest version "
+                             "that fits); spelled --qr-version because "
+                             "--version prints this tool's version. A "
+                             "version too small for the data at the chosen "
+                             "error correction is an error, not a silent "
+                             "resize")
+    parser.add_argument("--ecc-boost", action="store_true",
+                        help="raise error correction to the highest level "
+                             "that still fits in the same QR version "
+                             "(auto-selected, or --qr-version) instead of "
+                             "growing the code — more redundancy, same "
+                             "size; no-op when already H or nothing "
+                             "higher fits (a --logo already raises to H)")
     parser.add_argument("--logo", metavar="FILE", default=None,
                         help="image file to overlay at the centre of the QR "
                              "code (PNG output only; a white backing is added "
@@ -689,6 +726,17 @@ def build_parser() -> argparse.ArgumentParser:
                         help="logo size as a percentage of the QR code's side "
                              "(5-30, default: 20; larger logos can make the "
                              "code unscannable)")
+    parser.add_argument("--border-radius", metavar="FRACTION", type=float,
+                        default=0.0,
+                        help="corner radius of the dark modules as a "
+                             "fraction of one module, 0-0.5 (default: 0, "
+                             "square modules; 0.5 fully rounded). Only "
+                             "exposed corners are rounded, so finder "
+                             "patterns keep their structure. Applies to "
+                             "PNG and SVG and composes with colours, "
+                             "--quiet-zone, --box-size, --batch and "
+                             "--logo. (Not the margin: that is "
+                             "--border/--quiet-zone.)")
     parser.add_argument("--fill-color", metavar="COLOR", default="black",
                         help="colour of the dark modules: a hex colour like "
                              "#1a2b3c (or #abc) or a colour name like 'red' "
@@ -757,6 +805,83 @@ def resolve_error_correction(level: str, has_logo: bool) -> tuple[str, bool]:
     return level, False
 
 
+def validate_qr_version(value: int | None) -> int | None:
+    """Check a --qr-version value; return it unchanged (None = auto).
+
+    QR versions run 1 (21x21 modules) to 40 (177x177). The flag is
+    spelled --qr-version because --version already prints this
+    tool's own version.
+    """
+    if value is not None and not 1 <= value <= 40:
+        raise ValueError(
+            f"--qr-version must be between 1 and 40 (got {value}); "
+            "omit it to auto-select the smallest version that fits"
+        )
+    return value
+
+
+def _fits_at(payload: str, level: str, version: int) -> bool:
+    """True when *payload* fits in QR *version* at error correction *level*."""
+    qr = qrcode.QRCode(version=version,
+                       error_correction=ERROR_CORRECTION_LEVELS[level])
+    qr.add_data(payload)
+    try:
+        qr.make(fit=False)
+    except (DataOverflowError, ValueError):
+        return False
+    return True
+
+
+def resolve_version_and_ec(payload: str, level: str,
+                           qr_version: int | None = None,
+                           ecc_boost: bool = False) -> tuple[int, str]:
+    """Effective (QR version, error-correction level) for *payload*.
+
+    Without *qr_version* the smallest version that fits at *level*
+    is chosen (the historical behaviour); with one, that exact
+    version is used and a payload that does not fit there at *level*
+    is a ValueError naming the version, instead of silently growing
+    the code. With *ecc_boost*, the level is then raised to the
+    highest one that still fits in that same version — more
+    redundancy for free, same printed size; already-H and
+    nothing-higher-fits are no-ops. A payload too large for even
+    version 40 raises the usual too-large ValueError.
+    """
+    validate_qr_version(qr_version)
+    if qr_version is None:
+        qr = qrcode.QRCode(
+            version=None,
+            error_correction=ERROR_CORRECTION_LEVELS[level])
+        qr.add_data(payload)
+        try:
+            qr.make(fit=True)
+        except (DataOverflowError, ValueError):
+            raise ValueError(
+                "data is too large to fit in a QR code "
+                f"(error correction {level}); shorten the input or "
+                "use a lower error correction level"
+            ) from None
+        version = qr.version
+    else:
+        version = qr_version
+        if not _fits_at(payload, level, version):
+            raise ValueError(
+                f"data does not fit in QR version {version} at error "
+                f"correction {level}; use a larger --qr-version, a "
+                "lower --error-correction, or shorten the input"
+            )
+    effective = level
+    if ecc_boost:
+        for candidate in reversed(ERROR_CORRECTION_ORDER):
+            if ERROR_CORRECTION_ORDER.index(candidate) \
+                    <= ERROR_CORRECTION_ORDER.index(level):
+                break
+            if _fits_at(payload, candidate, version):
+                effective = candidate
+                break
+    return version, effective
+
+
 def apply_logo(img: Image.Image, logo_path: str,
                logo_size_pct: int) -> Image.Image:
     """Paste *logo_path* centred on the QR image *img* (a Pillow image).
@@ -802,13 +927,182 @@ def apply_logo(img: Image.Image, logo_path: str,
     return base
 
 
+def validate_border_radius(value: float) -> float:
+    """Check a --border-radius value; return it unchanged.
+
+    A fraction of one module, 0..0.5: 0 is square modules (the
+    historical rendering), 0.5 fully rounded. Raises ValueError for
+    anything outside, including nan/inf.
+    """
+    if not math.isfinite(value) or not 0 <= value <= MAX_BORDER_RADIUS:
+        raise ValueError(
+            f"--border-radius must be between 0 and "
+            f"{MAX_BORDER_RADIUS} (a fraction of one module; got "
+            f"{value}); 0 is square modules, 0.5 fully rounded")
+    return value
+
+
+def _rounded_corners(modules: list[list[bool]], row: int,
+                     col: int) -> tuple[bool, bool, bool, bool]:
+    """Which corners of a dark module to round: (TL, TR, BR, BL).
+
+    A corner is rounded only when both orthogonal neighbours across
+    it are light (or off the code). A corner touching a dark
+    neighbour stays square, so runs of modules keep straight shared
+    edges and the finder patterns keep their structure — only the
+    exposed outline of each dark region is softened.
+    """
+    n = len(modules)
+
+    def dark(r: int, c: int) -> bool:
+        return 0 <= r < n and 0 <= c < n and modules[r][c]
+
+    above, below = dark(row - 1, col), dark(row + 1, col)
+    left, right = dark(row, col - 1), dark(row, col + 1)
+    return (not above and not left, not above and not right,
+            not below and not right, not below and not left)
+
+
+def _render_png_rounded(modules: list[list[bool]], box_size: int,
+                        border: int, radius: float,
+                        fill_rgb: tuple[int, int, int],
+                        back_rgb: tuple[int, int, int]) -> Image.Image:
+    """PNG image with rounded dark modules (radius > 0).
+
+    Drawn supersampled (up to 4x, less for huge images) and
+    downscaled, so the curves are antialiased instead of jagged at
+    small --box-size values.
+    """
+    side_px = (len(modules) + 2 * border) * box_size
+    supersample = 4 if side_px <= 2500 else 2 if side_px <= 5000 else 1
+    img = Image.new("RGB", (side_px * supersample,) * 2, back_rgb)
+    draw = ImageDraw.Draw(img)
+    cell = box_size * supersample
+    # Drawn by hand (cross + corner quadrants), not with
+    # ImageDraw.rounded_rectangle: Pillow's version raises
+    # "y1 must be greater than or equal to y0" for radii near half
+    # the cell when only some corners are rounded, which is exactly
+    # the exposed-corner shapes a QR code needs at radius 0.5.
+    r = int(round(radius * cell))
+    for row, line in enumerate(modules):
+        for col, is_dark in enumerate(line):
+            if not is_dark:
+                continue
+            x0 = (col + border) * cell
+            y0 = (row + border) * cell
+            x1, y1 = x0 + cell - 1, y0 + cell - 1
+            if r == 0:
+                draw.rectangle([x0, y0, x1, y1], fill=fill_rgb)
+                continue
+            if x0 + r <= x1 - r:
+                draw.rectangle([x0 + r, y0, x1 - r, y1], fill=fill_rgb)
+            if y0 + r <= y1 - r:
+                draw.rectangle([x0, y0 + r, x1, y1 - r], fill=fill_rgb)
+            corners = _rounded_corners(modules, row, col)
+            # (corner box, pieslice start/end) per corner TL TR BR BL.
+            boxes = [
+                ([x0, y0, x0 + 2 * r - 1, y0 + 2 * r - 1], 180, 270),
+                ([x1 - 2 * r + 1, y0, x1, y0 + 2 * r - 1], 270, 360),
+                ([x1 - 2 * r + 1, y1 - 2 * r + 1, x1, y1], 0, 90),
+                ([x0, y1 - 2 * r + 1, x0 + 2 * r - 1, y1], 90, 180),
+            ]
+            quadrants = [(x0, y0), (x1 - r + 1, y0),
+                         (x1 - r + 1, y1 - r + 1), (x0, y1 - r + 1)]
+            for rounded, (box, start, end), (qx0, qy0) in zip(
+                    corners, boxes, quadrants):
+                if rounded:
+                    draw.pieslice(box, start, end, fill=fill_rgb)
+                else:
+                    draw.rectangle([qx0, qy0, qx0 + r - 1, qy0 + r - 1],
+                                   fill=fill_rgb)
+    if supersample > 1:
+        img = img.resize((side_px, side_px), Image.LANCZOS)
+    return img
+
+
+def _svg_number(value: float) -> str:
+    return f"{value:.6g}"
+
+
+def _render_svg(modules: list[list[bool]], box_size: int, border: int,
+                radius: float, fill_color: str,
+                back_color: str) -> str:
+    """SVG document for the module matrix, in module units.
+
+    The background is a real <rect> in back_color and the dark
+    modules carry fill_color as their fill — fixed in v1.13.0:
+    qrcode's SvgImage was handed fill_color/back_color as keyword
+    arguments it does not understand, so they landed as invalid
+    attributes on the root element and every SVG rendered black on
+    transparent whatever colours were asked for (the old test only
+    checked the colour strings appeared in the file). With
+    radius > 0 the modules are one <path> of rounded-corner shapes
+    (exposed corners only, see _rounded_corners); radius 0 keeps
+    one square <rect> per dark module. The physical size keeps the
+    historical scale (box_size 10 = 1mm per module) and a viewBox
+    in module units is included so the file scales cleanly.
+    """
+    side = len(modules) + 2 * border
+    width_mm = _svg_number(side * box_size / 10)
+    parts = [
+        "<?xml version='1.0' encoding='UTF-8'?>",
+        f'<svg xmlns="http://www.w3.org/2000/svg" '
+        f'width="{width_mm}mm" height="{width_mm}mm" '
+        f'viewBox="0 0 {side} {side}">',
+        f'<rect x="0" y="0" width="{side}" height="{side}" '
+        f'fill="{back_color}"/>',
+    ]
+    if radius == 0:
+        for row, line in enumerate(modules):
+            for col, is_dark in enumerate(line):
+                if is_dark:
+                    parts.append(
+                        f'<rect x="{col + border}" y="{row + border}" '
+                        f'width="1" height="1" fill="{fill_color}"/>')
+    else:
+        r = radius
+        subpaths = []
+        for row, line in enumerate(modules):
+            for col, is_dark in enumerate(line):
+                if not is_dark:
+                    continue
+                x, y = col + border, row + border
+                tl, tr, br, bl = _rounded_corners(modules, row, col)
+                d = [f"M{_svg_number(x + (r if tl else 0))} {y}"]
+                d.append(f"H{_svg_number(x + 1 - (r if tr else 0))}")
+                if tr:
+                    d.append(f"A{_svg_number(r)} {_svg_number(r)} 0 0 1 "
+                             f"{x + 1} {_svg_number(y + r)}")
+                d.append(f"V{_svg_number(y + 1 - (r if br else 0))}")
+                if br:
+                    d.append(f"A{_svg_number(r)} {_svg_number(r)} 0 0 1 "
+                             f"{_svg_number(x + 1 - r)} {y + 1}")
+                d.append(f"H{_svg_number(x + (r if bl else 0))}")
+                if bl:
+                    d.append(f"A{_svg_number(r)} {_svg_number(r)} 0 0 1 "
+                             f"{x} {_svg_number(y + 1 - r)}")
+                d.append(f"V{_svg_number(y + (r if tl else 0))}")
+                if tl:
+                    d.append(f"A{_svg_number(r)} {_svg_number(r)} 0 0 1 "
+                             f"{_svg_number(x + r)} {y}")
+                d.append("Z")
+                subpaths.append("".join(d))
+        parts.append(f'<path d="{"".join(subpaths)}" '
+                     f'fill="{fill_color}"/>')
+    parts.append("</svg>")
+    return "\n".join(parts) + "\n"
+
+
 def generate_qr(payload: str, out_path: str, box_size: int, border: int,
                 error_correction: str, fmt: str = "png",
                 logo_path: str | None = None,
                 logo_size_pct: int = 20,
                 fill_color: str = "black",
                 back_color: str = "white",
-                quiet_zone: int | None = None) -> tuple[int, str, str]:
+                quiet_zone: int | None = None,
+                qr_version: int | None = None,
+                ecc_boost: bool = False,
+                border_radius: float = 0.0) -> tuple[int, str, str]:
     """Render *payload* as a QR code in PNG or SVG format.
 
     Returns ``(version, resolved_output_path, size_description)`` where the
@@ -818,12 +1112,23 @@ def generate_qr(payload: str, out_path: str, box_size: int, border: int,
     that they differ) so a bad colour fails before any file is written.
     ``quiet_zone`` is the margin width in modules (0-32); when given it
     takes precedence over the legacy ``border`` argument, which is the
-    same setting under its old name.
+    same setting under its old name. ``qr_version`` (1-40) fixes the
+    code size instead of auto-selecting the smallest that fits, and
+    ``ecc_boost`` raises error correction to the highest level that
+    still fits in that version (see resolve_version_and_ec, which
+    callers can use to learn the effective level). A PNG side over
+    MAX_PNG_SIDE pixels is refused before rendering instead of
+    allocating an unbounded image for a huge --box-size.
+    ``border_radius`` (0..0.5, a fraction of one module) rounds the
+    exposed corners of the dark modules in both PNG and SVG; 0 is
+    the classic square rendering. It composes with colours, the
+    quiet zone, --box-size, batch mode and (PNG) a centre logo.
     """
     if box_size < 1:
         raise ValueError("--box-size/--size must be at least 1")
     border = validate_quiet_zone(
         quiet_zone if quiet_zone is not None else border)
+    border_radius = validate_border_radius(border_radius)
     validate_colors(fill_color, back_color)
     if not 5 <= logo_size_pct <= 30:
         # Validated here, not only inside apply_logo(): without a logo
@@ -842,46 +1147,51 @@ def generate_qr(payload: str, out_path: str, box_size: int, border: int,
             "paste a logo onto); use --format png"
         )
 
+    validate_qr_version(qr_version)
     out_path = resolve_output_path(out_path, fmt)
 
+    # Resolve size/level first: a fixed version that cannot hold the
+    # payload, and a payload too large for version 40, both fail here
+    # with a plain-language message before any file is touched.
+    version, effective_ec = resolve_version_and_ec(
+        payload, error_correction, qr_version, ecc_boost)
     qr = qrcode.QRCode(
-        version=None,  # auto-select the smallest version that fits
-        error_correction=ERROR_CORRECTION_LEVELS[error_correction],
+        version=version,
+        error_correction=ERROR_CORRECTION_LEVELS[effective_ec],
         box_size=box_size,
         border=border,
     )
     qr.add_data(payload)
-    try:
-        qr.make(fit=True)
-    except DataOverflowError:
-        raise ValueError(
-            "data is too large to fit in a QR code "
-            f"(error correction {error_correction}); shorten the input or "
-            "use a lower error correction level"
-        ) from None
-    except ValueError:
-        # qrcode 8.x raises plain ValueError ("Invalid version (was 41,
-        # expected 1 to 40)") instead of DataOverflowError once the payload
-        # exceeds even version 40; same situation, same friendly message.
-        raise ValueError(
-            "data is too large to fit in a QR code "
-            f"(error correction {error_correction}); shorten the input or "
-            "use a lower error correction level"
-        ) from None
+    qr.make(fit=False)
+
+    if fmt == "png":
+        side_px = (qr.modules_count + 2 * border) * box_size
+        if side_px > MAX_PNG_SIDE:
+            raise ValueError(
+                f"--box-size {box_size} would make a {side_px}x{side_px} "
+                f"px PNG (max {MAX_PNG_SIDE}x{MAX_PNG_SIDE}); use a "
+                "smaller --box-size or --quiet-zone, or --format svg, "
+                "which scales freely"
+            )
 
     parent = os.path.dirname(os.path.abspath(out_path))
     os.makedirs(parent, exist_ok=True)
     if fmt == "svg":
-        # Vector output: one <rect> per dark module, scalable to any size.
-        # SvgImage ignores box_size (each module is 1 unit); --box-size
-        # therefore only affects PNG.
-        img = qr.make_image(fill_color=fill_color, back_color=back_color,
-                            image_factory=SvgImage)
-        img.save(out_path)
+        # Vector output in module units (see _render_svg: real fill
+        # and background colours, square rects or a rounded path).
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(_render_svg(qr.modules, box_size, border,
+                                border_radius, fill_color, back_color))
         side = qr.modules_count + 2 * border
         return qr.version, out_path, f"{side}x{side} modules"
 
-    img = qr.make_image(fill_color=fill_color, back_color=back_color)
+    if border_radius > 0:
+        img = _render_png_rounded(qr.modules, box_size, border,
+                                  border_radius,
+                                  _color_rgb(fill_color),
+                                  _color_rgb(back_color))
+    else:
+        img = qr.make_image(fill_color=fill_color, back_color=back_color)
     if logo_path is not None:
         img = apply_logo(img, logo_path, logo_size_pct)
     img.save(out_path)
@@ -894,7 +1204,10 @@ def run_batch(batch_path: str, out_dir: str, box_size: int, border: int,
               logo_size_pct: int = 20,
               fill_color: str = "black",
               back_color: str = "white",
-              quiet_zone: int | None = None) -> int:
+              quiet_zone: int | None = None,
+              qr_version: int | None = None,
+              ecc_boost: bool = False,
+              border_radius: float = 0.0) -> int:
     """Batch mode: one QR code per payload line in *batch_path*.
 
     Blank lines and lines starting with ``#`` (comments) are skipped;
@@ -904,10 +1217,18 @@ def run_batch(batch_path: str, out_dir: str, box_size: int, border: int,
     The file is read as UTF-8 with a BOM stripped (``utf-8-sig``), so a
     file saved by an editor that writes a byte-order mark does not
     smuggle U+FEFF into the first payload.
-    --format/--box-size/--border/--quiet-zone/--error-correction/--logo
-    apply to every code. Stops at the first line that fails, naming its line
+    --format/--box-size/--border/--quiet-zone/--error-correction/--logo,
+    --qr-version/--ecc-boost and --border-radius apply to every code (boosting is
+    resolved per payload, so lines may end up at different levels).
+    Stops at the first line that fails, naming its line
     number; codes already written stay on disk. Returns an exit code.
     """
+    try:
+        validate_qr_version(qr_version)
+        validate_border_radius(border_radius)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     try:
         with open(batch_path, encoding="utf-8-sig") as f:
             raw_lines = f.read().splitlines()
@@ -947,11 +1268,14 @@ def run_batch(batch_path: str, out_dir: str, box_size: int, border: int,
         name = f"qr-{index:0{width}d}.{fmt}"
         out_path = os.path.join(out_dir, name)
         try:
+            version, effective_ec = resolve_version_and_ec(
+                payload, error_correction, qr_version, ecc_boost)
             version, resolved, size = generate_qr(
-                payload, out_path, box_size, border, error_correction, fmt,
+                payload, out_path, box_size, border, effective_ec, fmt,
                 logo_path=logo_path, logo_size_pct=logo_size_pct,
                 fill_color=fill_color, back_color=back_color,
-                quiet_zone=quiet_zone)
+                quiet_zone=quiet_zone, qr_version=version,
+                border_radius=border_radius)
         except ValueError as exc:
             print(f"error: line {lineno}: {exc}", file=sys.stderr)
             return 1
@@ -961,7 +1285,7 @@ def run_batch(batch_path: str, out_dir: str, box_size: int, border: int,
             return 1
         print(f"QR code written to {resolved} "
               f"(version {version}, {size}, {fmt.upper()}, "
-              f"error correction {error_correction})")
+              f"error correction {effective_ec})")
     noun = "QR code" if len(payloads) == 1 else "QR codes"
     print(f"# {len(payloads)} {noun} written to {out_dir}", file=sys.stderr)
     return 0
@@ -1037,7 +1361,13 @@ def main(argv: list[str] | None = None) -> int:
               "pass only one", file=sys.stderr)
         return 2
     try:
+        validate_border_radius(args.border_radius)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    try:
         quiet_zone = resolve_quiet_zone(args.border, args.quiet_zone)
+        validate_qr_version(args.qr_version)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -1058,7 +1388,10 @@ def main(argv: list[str] | None = None) -> int:
                          logo_path=args.logo,
                          logo_size_pct=args.logo_size,
                          fill_color=args.fill_color,
-                         back_color=args.back_color)
+                         back_color=args.back_color,
+                         qr_version=args.qr_version,
+                         ecc_boost=args.ecc_boost,
+                         border_radius=args.border_radius)
     if args.out_dir is not None:
         # --out-dir only applies to --batch; it used to be silently
         # ignored for a single code, so a typo'd --out-dir looked like
@@ -1076,11 +1409,23 @@ def main(argv: list[str] | None = None) -> int:
         # keep their existing exit 1.
         return 2 if args.calendar is not None else 1
     try:
+        version, effective_ec = resolve_version_and_ec(
+            payload, error_correction, args.qr_version, args.ecc_boost)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if effective_ec != error_correction:
+        print(f"note: --ecc-boost raised error correction "
+              f"{error_correction} -> {effective_ec} within QR version "
+              f"{version} (same size, more redundancy)", file=sys.stderr)
+        error_correction = effective_ec
+    try:
         version, out_path, size = generate_qr(
             payload, args.out or "qr.png", args.box_size, quiet_zone,
             error_correction, args.format,
             logo_path=args.logo, logo_size_pct=args.logo_size,
             fill_color=args.fill_color, back_color=args.back_color,
+            qr_version=version, border_radius=args.border_radius,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)

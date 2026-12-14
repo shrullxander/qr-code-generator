@@ -868,6 +868,196 @@ class GeoPayloadTests(unittest.TestCase):
         self.assertEqual(code, 2, msg=err)
 
 
+
+
+class TestQrVersionAndEccBoost(unittest.TestCase):
+    """--qr-version N / --ecc-boost (v1.12.0): QR size + EC control.
+
+    --qr-version (not --version, which prints the tool version) fixes
+    the code size 1-40; --ecc-boost raises error correction to the
+    highest level that still fits in that same version.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_resolve_auto_and_boost(self):
+        # https://example.com at M is version 2; Q still fits in
+        # version 2, H would need version 3 — so boost lands on Q.
+        self.assertEqual(
+            qg.resolve_version_and_ec("https://example.com", "M"),
+            (2, "M"))
+        self.assertEqual(
+            qg.resolve_version_and_ec("https://example.com", "M",
+                                      ecc_boost=True),
+            (2, "Q"))
+        self.assertEqual(
+            qg.resolve_version_and_ec("hello", "L", ecc_boost=True),
+            (1, "H"))
+
+    def test_resolve_fixed_version_boosts_within_it(self):
+        self.assertEqual(
+            qg.resolve_version_and_ec("hello", "L", qr_version=10,
+                                      ecc_boost=True),
+            (10, "H"))
+        self.assertEqual(
+            qg.resolve_version_and_ec("hello", "M", qr_version=5),
+            (5, "M"))
+
+    def test_boost_noop_at_h(self):
+        self.assertEqual(
+            qg.resolve_version_and_ec("hello", "H", ecc_boost=True),
+            (1, "H"))
+
+    def test_fixed_version_too_small_is_error(self):
+        with self.assertRaisesRegex(ValueError, "does not fit in QR version 1"):
+            qg.resolve_version_and_ec("x" * 100, "H", qr_version=1)
+        out = self.dir / "small.png"
+        with self.assertRaisesRegex(ValueError, "does not fit"):
+            qg.generate_qr("x" * 100, str(out), 10, 4, "H", qr_version=1)
+        self.assertFalse(out.exists())
+
+    def test_qr_version_range_validated(self):
+        for bad in (0, 41, -1, 1000):
+            with self.assertRaisesRegex(ValueError, "between 1 and 40"):
+                qg.validate_qr_version(bad)
+            with self.assertRaisesRegex(ValueError, "between 1 and 40"):
+                qg.generate_qr("hello", str(self.dir / "x.png"),
+                               10, 4, "M", qr_version=bad)
+        self.assertIsNone(qg.validate_qr_version(None))
+        self.assertEqual(qg.validate_qr_version(40), 40)
+
+    def test_generate_fixed_version_size(self):
+        out = self.dir / "v5.png"
+        version, _, size = qg.generate_qr(
+            "hello", str(out), 10, 4, "M", qr_version=5)
+        self.assertEqual(version, 5)
+        # version 5 = 37 modules; (37 + 2*4) * 10 = 450 px
+        self.assertEqual(size, "450x450 px")
+        with Image.open(out) as img:
+            self.assertEqual(img.size, (450, 450))
+
+    def test_generate_ecc_boost_keeps_version(self):
+        out = self.dir / "boost.png"
+        version, _, size = qg.generate_qr(
+            "https://example.com", str(out), 10, 4, "M", ecc_boost=True)
+        self.assertEqual(version, 2)
+        self.assertEqual(size, "330x330 px")
+
+    def test_cli_ecc_boost_reports_raised_level(self):
+        out = self.dir / "site.png"
+        code, stdout, stderr = run_cli(
+            "--url", "https://example.com", "--ecc-boost",
+            "--out", str(out))
+        self.assertEqual(code, 0)
+        self.assertIn("version 2", stdout)
+        self.assertIn("error correction Q", stdout)
+        self.assertIn("M -> Q", stderr)
+        self.assertTrue(out.exists())
+
+    def test_cli_qr_version_and_range_error(self):
+        out = self.dir / "v5.png"
+        code, stdout, _ = run_cli("--text", "hello", "--qr-version", "5",
+                                  "--out", str(out))
+        self.assertEqual(code, 0)
+        self.assertIn("version 5", stdout)
+        code, _, stderr = run_cli("--text", "hello", "--qr-version", "41",
+                                  "--out", str(self.dir / "bad.png"))
+        self.assertEqual(code, 1)
+        self.assertIn("--qr-version must be between 1 and 40", stderr)
+        self.assertFalse((self.dir / "bad.png").exists())
+
+    def test_cli_version_still_prints_tool_version(self):
+        code, stdout, _ = run_cli("--version")
+        self.assertEqual(code, 0)
+        self.assertIn(qg.__version__, stdout)
+
+    def test_cli_svg_qr_version(self):
+        out = self.dir / "v5.svg"
+        code, stdout, _ = run_cli("--text", "hello", "--qr-version", "5",
+                                  "--format", "svg", "--out", str(out))
+        self.assertEqual(code, 0)
+        self.assertIn("45x45 modules", stdout)
+
+    def test_batch_qr_version_and_boost_per_line(self):
+        batch = self.dir / "batch.txt"
+        batch.write_text("hello\nhttps://example.com\n", encoding="utf-8")
+        out_dir = self.dir / "codes"
+        code, stdout, _ = run_cli(
+            "--batch", str(batch), "--out-dir", str(out_dir),
+            "--qr-version", "2", "--ecc-boost")
+        self.assertEqual(code, 0)
+        lines = stdout.splitlines()
+        self.assertEqual(len(lines), 2)
+        # hello boosts M -> H in version 2; the URL only reaches Q.
+        self.assertIn("error correction H", lines[0])
+        self.assertIn("error correction Q", lines[1])
+        self.assertTrue((out_dir / "qr-001.png").exists())
+        self.assertTrue((out_dir / "qr-002.png").exists())
+
+    def test_logo_with_ecc_boost_stays_h(self):
+        logo = self.dir / "logo.png"
+        _make_logo(logo)
+        out = self.dir / "branded.png"
+        code, stdout, _ = run_cli(
+            "--text", "hello", "--logo", str(logo), "--ecc-boost",
+            "--out", str(out))
+        self.assertEqual(code, 0)
+        self.assertIn("error correction H", stdout)
+
+
+class TestPngSizeCap(unittest.TestCase):
+    """Regression (v1.12.0): --box-size had no upper bound, so
+    --box-size 100000 tried to allocate a ~2.9M-pixel-side image and
+    hung instead of failing. PNG sides are now capped at
+    MAX_PNG_SIDE; SVG (vector) is unaffected."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_huge_box_size_rejected_no_file(self):
+        out = self.dir / "big.png"
+        with self.assertRaisesRegex(ValueError, "max 10000x10000"):
+            qg.generate_qr("hello", str(out), 100000, 4, "M")
+        self.assertFalse(out.exists())
+
+    def test_cli_huge_box_size_clean_error(self):
+        out = self.dir / "big.png"
+        code, _, stderr = run_cli("--text", "hello", "--box-size",
+                                  "100000", "--out", str(out))
+        self.assertEqual(code, 1)
+        self.assertIn("would make a 2900000x2900000 px PNG", stderr)
+        self.assertFalse(out.exists())
+
+    def test_large_but_under_cap_still_works(self):
+        out = self.dir / "poster.png"
+        version, _, size = qg.generate_qr("hello", str(out), 100, 4, "M")
+        self.assertEqual(size, "2900x2900 px")
+        self.assertTrue(out.exists())
+
+    def test_version_border_box_combo_over_cap_rejected(self):
+        out = self.dir / "combo.png"
+        with self.assertRaisesRegex(ValueError, "max 10000x10000"):
+            qg.generate_qr("hello", str(out), 100, 32, "M",
+                           qr_version=40)
+        self.assertFalse(out.exists())
+
+    def test_svg_ignores_box_size_cap(self):
+        out = self.dir / "big.svg"
+        version, _, size = qg.generate_qr(
+            "hello", str(out), 100000, 4, "M", "svg")
+        self.assertEqual(size, "29x29 modules")
+        self.assertTrue(out.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1226,3 +1416,119 @@ class TestSameFillAndBackColor(unittest.TestCase):
             "--text", "hello", "--fill-color", "#000",
             "--back-color", "#fff", "--out", str(self.dir / "ok.png"))
         self.assertEqual(code, 0, msg=err)
+
+
+class TestBorderRadius(unittest.TestCase):
+    """--border-radius FRACTION (v1.13.0): rounded dark modules in
+    PNG and SVG, exposed corners only; 0 = square (the old output).
+    Also regression: SVG colours used to land as invalid
+    fill_color=/back_color= attributes, so every SVG rendered black
+    on transparent whatever was asked for."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.logo = self.dir / "logo.png"
+        _make_logo(self.logo)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_validate_range(self):
+        for good in (0, 0.0, 0.25, 0.5):
+            self.assertEqual(qg.validate_border_radius(good), good)
+        for bad in (-0.1, 0.51, 1, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "--border-radius"):
+                qg.validate_border_radius(bad)
+
+    def test_cli_out_of_range_exits_2_no_file(self):
+        out = self.dir / "x.png"
+        code, _, err = run_cli("--text", "hello", "--border-radius",
+                               "0.6", "--out", str(out))
+        self.assertEqual(code, 2, msg=err)
+        self.assertIn("--border-radius must be between 0 and 0.5", err)
+        self.assertFalse(out.exists())
+
+    def test_rounded_corners_only_exposed(self):
+        block = [[True, True], [True, True]]
+        # Top-left module of a 2x2 block: only its outer corner rounds.
+        self.assertEqual(qg._rounded_corners(block, 0, 0),
+                         (True, False, False, False))
+        self.assertEqual(qg._rounded_corners(block, 1, 1),
+                         (False, False, True, False))
+        self.assertEqual(qg._rounded_corners([[True]], 0, 0),
+                         (True, True, True, True))
+
+    def test_png_rounded_finder_corner(self):
+        out = str(self.dir / "rounded.png")
+        qg.generate_qr("hello", out, 10, 4, "M", border_radius=0.5)
+        with Image.open(out) as img:
+            img = img.convert("RGB")
+            self.assertEqual(img.size, (290, 290))
+            # Finder module (0,0) spans x/y 40..49: rounded corner is
+            # background, centre stays dark, quiet zone untouched.
+            # (near-white: the curve is antialiased)
+            self.assertGreater(img.getpixel((40, 40))[0], 240)
+            self.assertEqual(img.getpixel((45, 45)), (0, 0, 0))
+            self.assertEqual(img.getpixel((5, 5)), (255, 255, 255))
+
+    def test_png_default_is_square(self):
+        out = str(self.dir / "square.png")
+        qg.generate_qr("hello", out, 10, 4, "M")
+        with Image.open(out) as img:
+            self.assertEqual(img.convert("RGB").getpixel((40, 40)),
+                             (0, 0, 0))
+
+    def test_png_rounded_composes_colours_quiet_box_logo(self):
+        out = str(self.dir / "branded.png")
+        qg.generate_qr("hello", out, 20, 2, "M", border_radius=0.4,
+                       fill_color="#1a2b3c", back_color="#f5f0e6",
+                       logo_path=str(self.logo))
+        with Image.open(out) as img:
+            img = img.convert("RGB")
+            self.assertEqual(img.size, (500, 500))  # (21+4)*20
+            # Finder module at x/y 40..59, centre fill, corner back.
+            self.assertEqual(img.getpixel((50, 50)), (26, 43, 60))
+            corner = img.getpixel((40, 40))
+            self.assertTrue(all(abs(a - b) <= 4 for a, b in
+                                zip(corner, (245, 240, 230))), corner)
+            self.assertEqual(img.getpixel((250, 250)), (255, 0, 0))
+
+    def test_svg_rounded_path_and_colours(self):
+        out = str(self.dir / "rounded.svg")
+        qg.generate_qr("hello", out, 10, 4, "M", "svg",
+                       border_radius=0.5, fill_color="#1a2b3c",
+                       back_color="#f5f0e6")
+        text = Path(out).read_text(encoding="utf-8")
+        self.assertIn('<rect x="0" y="0" width="29" height="29" '
+                      'fill="#f5f0e6"/>', text)
+        self.assertIn("<path ", text)
+        self.assertIn("A0.5 0.5", text)  # arc segments
+        self.assertIn('fill="#1a2b3c"', text)
+        self.assertNotIn("fill_color=", text)
+
+    def test_svg_square_colours_actually_applied(self):
+        # Regression: colours were invalid root attributes and the
+        # modules rendered default black with no background at all.
+        out = str(self.dir / "navy.svg")
+        qg.generate_qr("hello", out, 10, 4, "M", "svg",
+                       fill_color="#1a2b3c", back_color="#f5f0e6")
+        text = Path(out).read_text(encoding="utf-8")
+        self.assertIn('fill="#f5f0e6"', text)   # background rect
+        self.assertIn('width="1" height="1" fill="#1a2b3c"', text)
+        self.assertNotIn("fill_color=", text)
+        self.assertNotIn("back_color=", text)
+        self.assertNotIn("<path", text)  # radius 0: square rects
+
+    def test_batch_rounded(self):
+        batch = self.dir / "payloads.txt"
+        batch.write_text("hello\nworld\n", encoding="utf-8")
+        out_dir = self.dir / "codes"
+        code, _, err = run_cli("--batch", str(batch), "--out-dir",
+                               str(out_dir), "--format", "svg",
+                               "--border-radius", "0.3")
+        self.assertEqual(code, 0, msg=err)
+        for name in ("qr-001.svg", "qr-002.svg"):
+            text = (out_dir / name).read_text(encoding="utf-8")
+            self.assertIn("<path ", text)
+            self.assertIn("A0.3 0.3", text)
