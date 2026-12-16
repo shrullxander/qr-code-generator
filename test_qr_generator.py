@@ -870,6 +870,156 @@ class GeoPayloadTests(unittest.TestCase):
 
 
 
+class TestWifiHiddenAndContact(unittest.TestCase):
+    """--wifi-hidden / --contact MECARD (v1.14.0), plus the
+    alpha-colour regression fix."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_hidden_wifi_payloads(self):
+        self.assertEqual(
+            qg.build_wifi_payload("Net", "12345678", "WPA", hidden=True),
+            "WIFI:T:WPA;S:Net;P:12345678;H:true;;")
+        self.assertEqual(
+            qg.build_wifi_payload("Open", None, "nopass", hidden=True),
+            "WIFI:T:nopass;S:Open;H:true;;")
+        # Default (not hidden) is byte-for-byte the old payload.
+        self.assertEqual(
+            qg.build_wifi_payload("Net", "12345678", "WPA"),
+            "WIFI:T:WPA;S:Net;P:12345678;;")
+
+    def test_cli_wifi_hidden_end_to_end_and_stray(self):
+        out = str(self.dir / "hidden.png")
+        code, stdout, err = run_cli(
+            "--wifi", "Net", "--password", "12345678",
+            "--wifi-hidden", "--out", out)
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("QR code written", stdout)
+        with Image.open(out) as img:
+            img.verify()
+        # Without --wifi it is a usage error, not silently ignored.
+        for extra in (["--text", "hi"], ["--contact", "Ada"]):
+            code, _, err = run_cli(*extra, "--wifi-hidden",
+                                   "--out", str(self.dir / "x.png"))
+            self.assertEqual(code, 2, msg=err)
+            self.assertIn("--wifi-hidden only applies with --wifi", err)
+
+    def test_mecard_name_only_and_single_word(self):
+        self.assertEqual(qg.build_mecard_payload("Ada Lovelace"),
+                         "MECARD:N:Lovelace,Ada;;")
+        self.assertEqual(qg.build_mecard_payload("Madonna"),
+                         "MECARD:N:Madonna;;")
+
+    def test_mecard_full_contact(self):
+        self.assertEqual(
+            qg.build_mecard_payload(
+                "Ada Lovelace",
+                phones=["+44 20 7946 0958", "+44 7700 900123"],
+                email="ada@example.com", org="Analytical Engines",
+                title="Mathematician", url="https://example.com",
+                address="12 Square, London", note="First programmer"),
+            "MECARD:N:Lovelace,Ada;ORG:Analytical Engines;"
+            "TITLE:Mathematician;TEL:+44 20 7946 0958;"
+            "TEL:+44 7700 900123;EMAIL:ada@example.com;"
+            "URL:https\\://example.com;ADR:12 Square\\, London;"
+            "NOTE:First programmer;;")
+
+    def test_mecard_values_are_escaped(self):
+        payload = qg.build_mecard_payload(
+            "Doe, John; Jr.", org="Acme: Inc.", note="a;b:c,d\\e")
+        self.assertIn("N:Jr.,Doe\\, John\\;;", payload)
+        self.assertIn("ORG:Acme\\: Inc.;", payload)
+        self.assertIn("NOTE:a\\;b\\:c\\,d\\\\e;;", payload)
+
+    def test_mecard_validation(self):
+        for bad in ("", "   "):
+            with self.assertRaisesRegex(ValueError, "must not be empty"):
+                qg.build_mecard_payload(bad)
+        with self.assertRaisesRegex(ValueError, "valid email address"):
+            qg.build_mecard_payload("Ada", email="not-an-email")
+        for bad_phone in ("call-me", "123:456", "+"):
+            with self.assertRaisesRegex(ValueError, "must be a phone number"):
+                qg.build_mecard_payload("Ada", phones=[bad_phone])
+        with self.assertRaisesRegex(ValueError, "control"):
+            qg.build_mecard_payload("Ada", note="line1\nline2")
+        # Blank optional fields are skipped, not emitted empty.
+        self.assertEqual(
+            qg.build_mecard_payload("Ada", phones=["", "  "], org=" "),
+            "MECARD:N:Ada;;")
+
+    def test_cli_contact_end_to_end(self):
+        out = str(self.dir / "ada.png")
+        code, stdout, err = run_cli(
+            "--contact", "Ada Lovelace",
+            "--contact-phone", "+44 20 7946 0958",
+            "--contact-email", "ada@example.com",
+            "--contact-org", "Analytical Engines",
+            "--out", out)
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("QR code written", stdout)
+        with Image.open(out) as img:
+            img.verify()
+
+    def test_cli_contact_bad_input_exits_1(self):
+        code, _, err = run_cli("--contact", "Ada",
+                               "--contact-email", "not-an-email",
+                               "--out", str(self.dir / "x.png"))
+        self.assertEqual(code, 1)
+        self.assertIn("valid email address", err)
+        self.assertFalse((self.dir / "x.png").exists())
+
+    def test_cli_contact_fields_need_contact(self):
+        for extra in (["--contact-phone", "+1"],
+                      ["--contact-email", "a@b.co"],
+                      ["--contact-org", "Acme"],
+                      ["--contact-title", "Boss"],
+                      ["--contact-url", "https://example.com"],
+                      ["--contact-address", "1 Main St"],
+                      ["--contact-note", "Hi"]):
+            code, _, err = run_cli("--text", "hi", *extra,
+                                   "--out", str(self.dir / "x.png"))
+            self.assertEqual(code, 2, msg=err)
+            self.assertIn("only apply with --contact", err)
+
+    def test_cli_contact_conflicts_with_other_modes(self):
+        for extra in (["--text", "hi"], ["--vcard", "Ada"],
+                      ["--wifi", "Net", "--password", "12345678"]):
+            code, _, err = run_cli("--contact", "Ada", *extra,
+                                   "--out", str(self.dir / "x.png"))
+            self.assertEqual(code, 2, msg=err)
+            self.assertIn("not allowed with", err)
+        batch = self.dir / "payloads.txt"
+        batch.write_text("hello\n", encoding="utf-8")
+        code, _, err = run_cli("--batch", str(batch), "--contact", "Ada")
+        self.assertEqual(code, 2, msg=err)
+        self.assertIn("cannot be combined", err)
+
+    def test_alpha_colours_rejected(self):
+        # Regression: ImageColor.getrgb parses alpha forms, so
+        # --fill-color "#00000000" passed validation and rendered
+        # fully transparent (invisible) modules in SVG while PNG
+        # dropped the alpha and rendered black. Only the documented
+        # #RGB/#RRGGBB and colour names are accepted now.
+        for bad in ("#00000000", "#abcd", "rgba(0,0,0,0)",
+                    "rgb(255,0,0)", "hsl(0,100%,50%)"):
+            with self.assertRaisesRegex(ValueError, "must be a hex colour"):
+                qg.validate_color(bad, "--fill-color")
+        self.assertEqual(qg.validate_color("DarkBlue", "--fill-color"),
+                         "DarkBlue")
+        out = self.dir / "invisible.svg"
+        code, _, err = run_cli("--text", "hello", "--format", "svg",
+                               "--fill-color", "#00000000",
+                               "--out", str(out))
+        self.assertEqual(code, 1, msg=err)
+        self.assertIn("--fill-color must be a hex colour", err)
+        self.assertFalse(out.exists())
+
+
 class TestQrVersionAndEccBoost(unittest.TestCase):
     """--qr-version N / --ecc-boost (v1.12.0): QR size + EC control.
 

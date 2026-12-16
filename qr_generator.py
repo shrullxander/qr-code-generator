@@ -5,6 +5,8 @@ Usage:
     python qr_generator.py --text "Hello, world!" --out hello.png
     python qr_generator.py --url https://example.com --out site.png
     python qr_generator.py --wifi "My Network" --password "s3cr3t!" --auth WPA --out wifi.png
+    python qr_generator.py --wifi "Hidden Net" --password "s3cr3t!" --wifi-hidden --out wifi-hidden.png
+    python qr_generator.py --contact "Ada Lovelace" --contact-phone "+44 20 7946 0958" --contact-email ada@example.com --out ada-mecard.png
     python qr_generator.py --email hello@example.com --email-subject "Hi" --email-body "Hello!" --out mail.png
     python qr_generator.py --sms "+62 813-8284-2626" --sms-body "Hello!" --out sms.png
     python qr_generator.py --geo "37.7749,-122.4194" --out sf.png
@@ -43,7 +45,7 @@ from PIL import Image, ImageColor, ImageDraw
 from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, ERROR_CORRECT_Q
 from qrcode.exceptions import DataOverflowError
 
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 
 # Quiet-zone (margin) width around the code, in modules. The QR spec
 # recommends 4; 0 is allowed for tight layouts (the surrounding page
@@ -81,10 +83,15 @@ MAX_PNG_SIDE = 10000
 AUTH_TYPES = ("WPA", "WEP", "NOPASS")
 
 # A colour is a hex value (#RGB or #RRGGBB) or a colour name Pillow
-# knows ("red", "darkblue", ...). Names are validated through
-# Pillow so a typo fails here with a clear message instead of
-# surfacing as a Pillow error (PNG) or silently landing verbatim in
-# the file (SVG, which never validates colour strings itself).
+# knows ("red", "darkblue", ...). Names are checked against
+# Pillow's colour map so a typo fails here with a clear message
+# instead of surfacing as a Pillow error (PNG) or silently landing
+# verbatim in the file (SVG, which never validates colour strings
+# itself). Deliberately NOT "whatever ImageColor.getrgb accepts":
+# getrgb also parses alpha forms (#RGBA, #RRGGBBAA, rgba(...)), and
+# --fill-color "#00000000" used to pass validation, then render
+# fully transparent (invisible, unscannable) modules in SVG while
+# PNG dropped the alpha and rendered black.
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
 # URI schemes that never take "//" after the colon: tel:+1, mailto:a@b,
@@ -106,14 +113,12 @@ def validate_color(value: str, flag: str) -> str:
     """
     if _HEX_COLOR_RE.match(value):
         return value
-    try:
-        ImageColor.getrgb(value)
-    except ValueError:
-        raise ValueError(
-            f"{flag} must be a hex colour like #1a2b3c (or #abc) or a "
-            f"colour name like 'red' (got {value!r})"
-        ) from None
-    return value
+    if value.lower() in ImageColor.colormap:
+        return value
+    raise ValueError(
+        f"{flag} must be a hex colour like #1a2b3c (or #abc) or a "
+        f"colour name like 'red' (got {value!r})"
+    )
 
 
 def _color_rgb(value: str) -> tuple[int, int, int]:
@@ -229,8 +234,15 @@ def escape_wifi_value(value: str) -> str:
     )
 
 
-def build_wifi_payload(ssid: str, password: str | None, auth: str) -> str:
-    """Build a ``WIFI:T:...;S:...;P:...;;`` payload for a WiFi QR code."""
+def build_wifi_payload(ssid: str, password: str | None, auth: str,
+                       hidden: bool = False) -> str:
+    """Build a ``WIFI:T:...;S:...;P:...;;`` payload for a WiFi QR code.
+
+    With *hidden* the payload carries ``H:true`` (the de-facto
+    hidden-SSID field), so the phone probes for the network by name
+    instead of waiting to see it broadcast; without it the payload
+    is byte-for-byte the historical one.
+    """
     auth = auth.upper()
     if auth not in AUTH_TYPES:
         raise ValueError(f"invalid auth type {auth!r}; expected one of: {', '.join(AUTH_TYPES)}")
@@ -247,16 +259,17 @@ def build_wifi_payload(ssid: str, password: str | None, auth: str) -> str:
             f"{len(ssid)} characters)"
         )
     _reject_control_chars(ssid, "WiFi SSID")
+    hidden_field = "H:true;" if hidden else ""
     if auth == "NOPASS":
         # No password field for open networks; ignore any --password given.
-        return f"WIFI:T:nopass;S:{escape_wifi_value(ssid)};;"
+        return f"WIFI:T:nopass;S:{escape_wifi_value(ssid)};{hidden_field};"
     if password is None or password == "":
         raise ValueError(f"--password is required for auth type {auth!r}")
     _reject_control_chars(password, "WiFi password")
     validate_wifi_password(password, auth)
     return (
         f"WIFI:T:{auth};S:{escape_wifi_value(ssid)};"
-        f"P:{escape_wifi_value(password)};;"
+        f"P:{escape_wifi_value(password)};{hidden_field};"
     )
 
 
@@ -448,6 +461,99 @@ def build_vcard_payload(name: str, phones: list[str] | None = None,
     return "\n".join(lines)
 
 
+def escape_mecard_value(value: str) -> str:
+    """Escape a MECARD field value: backslash, ';', ':' and ','.
+
+    MECARD is a single line of ``KEY:value;`` fields, so those four
+    characters are structural and must be backslash-escaped inside a
+    value (a URL's colon included: ``URL:https\\://...``). Control
+    characters have no MECARD escape and are rejected by
+    build_mecard_payload, not silently dropped here.
+    """
+    return (
+        value.replace("\\", "\\\\")
+        .replace(";", "\\;")
+        .replace(":", "\\:")
+        .replace(",", "\\,")
+    )
+
+
+def build_mecard_payload(name: str, phones: list[str] | None = None,
+                         email: str | None = None, org: str | None = None,
+                         title: str | None = None,
+                         url: str | None = None,
+                         address: str | None = None,
+                         note: str | None = None) -> str:
+    """Build a MECARD payload for a contact QR code.
+
+    The compact one-line cousin of --vcard:
+    ``MECARD:N:Family,Given;TEL:...;EMAIL:...;;`` scans straight
+    into the phone's contacts. ``N`` (last word taken as the family
+    name, a single-word name kept as-is) is always present; ORG,
+    TITLE, one TEL per phone, EMAIL, URL, ADR and NOTE are added
+    only when given (blank values are skipped). Values are
+    MECARD-escaped (``\\``, ``;``, ``:``, ``,``); control characters
+    are rejected, since the format has no escape for them. Phones
+    must look like phone numbers (same check as --sms) and the
+    email like an email address (same check as --email), so a typo
+    fails here instead of saving a broken contact. The URL is kept
+    verbatim apart from escaping — no ``https://`` is prepended.
+    """
+    name = name.strip()
+    if not name:
+        raise ValueError("--contact name must not be empty")
+    cleaned: dict[str, str | None] = {}
+    for flag, value in (("--contact", name),
+                        ("--contact-org", org),
+                        ("--contact-title", title),
+                        ("--contact-url", url),
+                        ("--contact-address", address),
+                        ("--contact-note", note)):
+        if value is not None:
+            value = value.strip() or None
+        if value is not None and any(
+                ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+            raise ValueError(f"{flag} must not contain control characters")
+        cleaned[flag] = value
+    clean_phones = []
+    for phone in phones or []:
+        phone = phone.strip()
+        if not phone:
+            continue
+        if not _SMS_NUMBER_RE.match(phone) \
+                or not any(ch.isdigit() for ch in phone):
+            raise ValueError(
+                f"--contact-phone must be a phone number (digits, "
+                f"spaces, dashes, parentheses and a leading '+'; "
+                f"got {phone!r})")
+        clean_phones.append(phone)
+    parts = name.split()
+    if len(parts) >= 2:
+        structured = (f"{escape_mecard_value(parts[-1])},"
+                      f"{escape_mecard_value(' '.join(parts[:-1]))}")
+    else:
+        structured = escape_mecard_value(name)
+    fields = [f"N:{structured}"]
+    if cleaned["--contact-org"]:
+        fields.append(f"ORG:{escape_mecard_value(cleaned['--contact-org'])}")
+    if cleaned["--contact-title"]:
+        fields.append(
+            f"TITLE:{escape_mecard_value(cleaned['--contact-title'])}")
+    for phone in clean_phones:
+        fields.append(f"TEL:{escape_mecard_value(phone)}")
+    if email:
+        fields.append(
+            f"EMAIL:{escape_mecard_value(_validate_email_address(email, '--contact-email'))}")
+    if cleaned["--contact-url"]:
+        fields.append(f"URL:{escape_mecard_value(cleaned['--contact-url'])}")
+    if cleaned["--contact-address"]:
+        fields.append(
+            f"ADR:{escape_mecard_value(cleaned['--contact-address'])}")
+    if cleaned["--contact-note"]:
+        fields.append(f"NOTE:{escape_mecard_value(cleaned['--contact-note'])}")
+    return "MECARD:" + ";".join(fields) + ";;"
+
+
 # Datetimes for --calendar: "2026-12-25T10:00", with a space instead
 # of "T", with optional seconds, or a bare date (midnight). No timezone
 # suffix: the event is floating local time, as most phone calendars
@@ -595,7 +701,7 @@ def normalise_url(url: str) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="qr_generator.py",
-        description="Generate a QR code PNG or SVG from text, a URL, WiFi credentials, an email address, an SMS number, a map location, a vCard contact, or a calendar event.",
+        description="Generate a QR code PNG or SVG from text, a URL, WiFi credentials, an email address, an SMS number, a map location, a vCard or MECARD contact, or a calendar event.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
@@ -618,6 +724,14 @@ def build_parser() -> argparse.ArgumentParser:
                              "straight into the phone's contacts; add "
                              "details with --vcard-phone/--vcard-email/ "
                              "--vcard-org/--vcard-title/--vcard-url)")
+    source.add_argument("--contact", metavar="NAME",
+                        help="contact name to encode as a MECARD (the "
+                             "compact one-line contact card; scans "
+                             "straight into the phone's contacts; add "
+                             "details with --contact-phone/ "
+                             "--contact-email/--contact-org/ "
+                             "--contact-title/--contact-url/ "
+                             "--contact-address/--contact-note)")
     source.add_argument("--calendar", metavar="SUMMARY",
                         help="event title to encode as a calendar event "
                              "(scanning offers to add it to the phone's "
@@ -628,7 +742,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="batch mode: read one payload per line from "
                              "FILE (blank lines and #-comments skipped) and "
                              "write one QR code per line into --out-dir; "
-                             "cannot be combined with --text/--url/--wifi/--email/--sms/--geo/--vcard/--calendar "
+                             "cannot be combined with --text/--url/--wifi/--email/--sms/--geo/--vcard/--contact/--calendar "
                              "or --out")
     parser.add_argument("--out-dir", metavar="DIR", default=None,
                         help="output directory for --batch mode "
@@ -639,6 +753,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--auth", metavar="TYPE", default=None, type=str.upper,
                         choices=AUTH_TYPES,
                         help="WiFi security type: WPA, WEP or nopass (default: WPA)")
+    parser.add_argument("--wifi-hidden", action="store_true",
+                        help="mark the --wifi network as a hidden SSID "
+                             "(adds H:true to the payload, so the phone "
+                             "probes for it by name); only applies "
+                             "with --wifi")
     parser.add_argument("--email-subject", metavar="SUBJECT", default=None,
                         help="subject line for --email (percent-encoded into "
                              "the mailto: link)")
@@ -665,6 +784,22 @@ def build_parser() -> argparse.ArgumentParser:
                         help="job title for --vcard")
     parser.add_argument("--vcard-url", metavar="URL", default=None,
                         help="website for --vcard (kept verbatim)")
+    parser.add_argument("--contact-phone", metavar="PHONE", default=None,
+                        action="append",
+                        help="phone number for --contact (repeatable; "
+                             "one TEL field per number)")
+    parser.add_argument("--contact-email", metavar="EMAIL", default=None,
+                        help="email address for --contact")
+    parser.add_argument("--contact-org", metavar="ORG", default=None,
+                        help="organization / company for --contact")
+    parser.add_argument("--contact-title", metavar="TITLE", default=None,
+                        help="job title for --contact")
+    parser.add_argument("--contact-url", metavar="URL", default=None,
+                        help="website for --contact (kept verbatim)")
+    parser.add_argument("--contact-address", metavar="ADDRESS", default=None,
+                        help="postal address for --contact")
+    parser.add_argument("--contact-note", metavar="TEXT", default=None,
+                        help="note for --contact")
     parser.add_argument("--cal-start", metavar="DATETIME", default=None,
                         help="start date/time for --calendar, e.g. "
                              "2026-12-25T10:00 (a space may replace the T; "
@@ -769,13 +904,22 @@ def resolve_payload(args: argparse.Namespace) -> str:
                                    org=args.vcard_org,
                                    title=args.vcard_title,
                                    url=args.vcard_url)
+    if args.contact is not None:
+        return build_mecard_payload(args.contact, phones=args.contact_phone,
+                                    email=args.contact_email,
+                                    org=args.contact_org,
+                                    title=args.contact_title,
+                                    url=args.contact_url,
+                                    address=args.contact_address,
+                                    note=args.contact_note)
     if args.calendar is not None:
         return build_calendar_payload(args.calendar, args.cal_start,
                                       end=args.cal_end,
                                       location=args.cal_location,
                                       description=args.cal_description)
     # --wifi
-    return build_wifi_payload(args.wifi, args.password, args.auth or "WPA")
+    return build_wifi_payload(args.wifi, args.password, args.auth or "WPA",
+                              hidden=args.wifi_hidden)
 
 
 def resolve_output_path(out_path: str, fmt: str) -> str:
@@ -1297,18 +1441,19 @@ def main(argv: list[str] | None = None) -> int:
                   or args.wifi is not None or args.email is not None
                   or args.sms is not None
                   or args.geo is not None or args.vcard is not None
+                  or args.contact is not None
                   or args.calendar is not None)
     if args.batch is not None:
         if has_source:
             print("error: --batch cannot be combined with "
-                  "--text/--url/--wifi/--email/--sms/--geo/--vcard/--calendar", file=sys.stderr)
+                  "--text/--url/--wifi/--email/--sms/--geo/--vcard/--contact/--calendar", file=sys.stderr)
             return 2
         if args.out is not None:
             print("error: --batch writes into a directory; use --out-dir "
                   "instead of --out", file=sys.stderr)
             return 2
     elif not has_source:
-        print("error: one of --text, --url, --wifi, --email, --sms, --geo, --vcard, --calendar or "
+        print("error: one of --text, --url, --wifi, --email, --sms, --geo, --vcard, --contact, --calendar or "
               "--batch is required",
               file=sys.stderr)
         return 2
@@ -1317,6 +1462,10 @@ def main(argv: list[str] | None = None) -> int:
         # silently ignored otherwise, so a typo'd --password looked
         # like it did something while the code encoded something else.
         print("error: --password/--auth only apply with --wifi",
+              file=sys.stderr)
+        return 2
+    if args.wifi is None and args.wifi_hidden:
+        print("error: --wifi-hidden only applies with --wifi",
               file=sys.stderr)
         return 2
     if args.email is None and (args.email_subject is not None
@@ -1342,6 +1491,18 @@ def main(argv: list[str] | None = None) -> int:
                                or args.vcard_url is not None):
         print("error: --vcard-phone/--vcard-email/--vcard-org/"
               "--vcard-title/--vcard-url only apply with --vcard",
+              file=sys.stderr)
+        return 2
+    if args.contact is None and (args.contact_phone is not None
+                                 or args.contact_email is not None
+                                 or args.contact_org is not None
+                                 or args.contact_title is not None
+                                 or args.contact_url is not None
+                                 or args.contact_address is not None
+                                 or args.contact_note is not None):
+        print("error: --contact-phone/--contact-email/--contact-org/"
+              "--contact-title/--contact-url/--contact-address/"
+              "--contact-note only apply with --contact",
               file=sys.stderr)
         return 2
     if args.calendar is None and (args.cal_start is not None

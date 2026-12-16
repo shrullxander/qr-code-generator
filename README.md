@@ -2,7 +2,7 @@
 
 A small, dependency-light command-line tool that generates a QR code **PNG
 or SVG** from plain text, a URL, WiFi credentials, an email address, an SMS
-number, a map location, a vCard contact, or a calendar event. Offline, no accounts, no keys.
+number, a map location, a vCard or MECARD contact, or a calendar event. Offline, no accounts, no keys.
 
 ## Install
 
@@ -27,6 +27,9 @@ python qr_generator.py --wifi "My Network" --password "s3cr3t!" --auth WPA --out
 # Open network (no password)
 python qr_generator.py --wifi "Coffee Shop" --auth nopass --out wifi-open.png
 
+# Hidden SSID (new in v1.14.0) — the phone probes for the network by name
+python qr_generator.py --wifi "Hidden Net" --password "s3cr3t!" --wifi-hidden --out wifi-hidden.png
+
 # Email — scanning the code opens a pre-addressed compose window
 python qr_generator.py --email hello@example.com --out mail.png
 python qr_generator.py --email hello@example.com --email-subject "Say hi" --email-body "Hello!" --out mail.png
@@ -37,6 +40,9 @@ python qr_generator.py --sms "+62 813-8284-2626" --sms-body "Hello, this is me!"
 
 # vCard contact — scanning the code adds the contact to the phone
 python qr_generator.py --vcard "Ada Lovelace" --vcard-phone "+44 20 7946 0958" --vcard-email ada@example.com --vcard-org "Analytical Engines" --out ada.png
+
+# MECARD contact (new in v1.14.0) — the compact one-line contact card
+python qr_generator.py --contact "Ada Lovelace" --contact-phone "+44 20 7946 0958" --contact-email ada@example.com --contact-org "Analytical Engines" --out ada-mecard.png
 
 # Map location — scanning the code opens the pin in the phone's maps app
 python qr_generator.py --geo "37.7749,-122.4194" --out sf.png
@@ -90,6 +96,7 @@ python qr_generator.py --text "Hello, world!" --border-radius 0.3 --format svg -
 | `--wifi SSID` | WiFi network name (SSID) to encode | — |
 | `--password PASSWORD` | WiFi password (required unless `--auth nopass`) | — |
 | `--auth {WPA,WEP,nopass}` | WiFi security type | `WPA` |
+| `--wifi-hidden` | Mark the `--wifi` network as a hidden SSID (adds `H:true` to the payload; only applies with `--wifi`) | off |
 | `--email ADDRESS` | Email address to encode as a `mailto:` link | — |
 | `--email-subject SUBJECT` | Subject line for `--email` (percent-encoded into the link) | — |
 | `--email-body BODY` | Body text for `--email` (percent-encoded into the link) | — |
@@ -103,6 +110,14 @@ python qr_generator.py --text "Hello, world!" --border-radius 0.3 --format svg -
 | `--vcard-org ORG` | Organization / company for `--vcard` | — |
 | `--vcard-title TITLE` | Job title for `--vcard` | — |
 | `--vcard-url URL` | Website for `--vcard` (kept verbatim) | — |
+| `--contact NAME` | Contact name to encode as a MECARD contact card | — |
+| `--contact-phone PHONE` | Phone number for `--contact` (repeatable; one `TEL` field each) | — |
+| `--contact-email EMAIL` | Email address for `--contact` | — |
+| `--contact-org ORG` | Organization / company for `--contact` | — |
+| `--contact-title TITLE` | Job title for `--contact` | — |
+| `--contact-url URL` | Website for `--contact` (kept verbatim) | — |
+| `--contact-address ADDRESS` | Postal address for `--contact` (`ADR`) | — |
+| `--contact-note TEXT` | Note for `--contact` (`NOTE`) | — |
 | `--calendar SUMMARY` | Event title to encode as a calendar event (`VCALENDAR`/`VEVENT`; scanning offers to add it to the phone's calendar) | — |
 | `--cal-start DATETIME` | Start date/time for `--calendar`, e.g. `2026-12-25T10:00` (a space may replace the `T`; seconds optional; a bare date means midnight) | — |
 | `--cal-end DATETIME` | End date/time for `--calendar` (same format; must be after `--cal-start`) | — |
@@ -126,13 +141,14 @@ python qr_generator.py --text "Hello, world!" --border-radius 0.3 --format svg -
 | `--out-dir DIR` | Output directory for `--batch` mode (created if needed) | `qr-batch` |
 | `--version` | Print version and exit | — |
 
-Exactly one of `--text`, `--url`, `--wifi`, `--email`, `--sms`, `--geo`, `--vcard`, `--calendar`, or `--batch` is required.
-`--batch` cannot be combined with `--text`/`--url`/`--wifi`/`--email`/`--sms`/`--geo`/`--vcard`/`--calendar` or with
-`--out` (use `--out-dir` instead). `--password`/`--auth` only apply with
+Exactly one of `--text`, `--url`, `--wifi`, `--email`, `--sms`, `--geo`, `--vcard`, `--contact`, `--calendar`, or `--batch` is required.
+`--batch` cannot be combined with `--text`/`--url`/`--wifi`/`--email`/`--sms`/`--geo`/`--vcard`/`--contact`/`--calendar` or with
+`--out` (use `--out-dir` instead). `--password`/`--auth`/`--wifi-hidden` only apply with
 `--wifi`, `--email-subject`/`--email-body` only with `--email`, `--sms-body`
 only with `--sms`, `--geo-label`
 only with `--geo`, the
-`--vcard-*` fields only with `--vcard`, and the
+`--vcard-*` fields only with `--vcard`, the
+`--contact-*` fields only with `--contact`, and the
 `--cal-*` fields only with `--calendar` — passing
 them without their source flag is now an error instead of being silently
 ignored (v1.6.0). Bad `--calendar` input (a missing or unparseable
@@ -205,7 +221,11 @@ python qr_generator.py --batch tables.txt --out-dir codes/
   to be written as invalid `fill_color=`/`back_color=` attributes on
   the root element, so every SVG actually rendered black on
   transparent whatever was asked for; the background is now a real
-  rect and the modules carry the fill.) The two must differ — identical colours
+  rect and the modules carry the fill.) Only `#RGB`/`#RRGGBB` and
+  colour names are accepted: alpha forms like `#00000000` or
+  `rgba(...)` are rejected (fixed in v1.14.0 — they used to pass
+  validation, then render fully transparent, invisible modules in
+  SVG while PNG dropped the alpha and rendered black). The two must differ — identical colours
   (including equivalent spellings like `white` vs `#fff`) are rejected
   instead of producing an invisible, unscannable square. A centre
   logo is supported with `--logo FILE` (PNG output only): the logo is
@@ -256,6 +276,16 @@ python qr_generator.py --batch tables.txt --out-dir codes/
   line per `--vcard-phone`, `EMAIL` and `URL` when given. Values are
   vCard-escaped (`\`, newline, `;`, `,`); other control characters are
   rejected, and the email gets the same validation as `--email`.
+- **MECARD payloads are the compact one-line contact card.**
+  `--contact NAME` (new in v1.14.0) writes
+  `MECARD:N:Family,Given;...;;` plus `ORG`, `TITLE`, one `TEL` per
+  `--contact-phone`, `EMAIL`, `URL`, `ADR` (`--contact-address`) and
+  `NOTE` (`--contact-note`) when given. Values are MECARD-escaped
+  (`\`, `;`, `:`, `,` — a URL's colon included); control characters
+  are rejected, phones must look like phone numbers (same check as
+  `--sms`), and the email gets the same validation as `--email`.
+  Prefer `--vcard` if a scanner mishandles MECARD; both scan into
+  the phone's contacts on Android and iOS.
 - **Calendar payloads follow iCalendar (`VCALENDAR`/`VEVENT`).**
   `--calendar SUMMARY` needs `--cal-start` (e.g. `2026-12-25T10:00`; a
   space may replace the `T`, seconds are optional, a bare date means
@@ -270,7 +300,9 @@ python qr_generator.py --batch tables.txt --out-dir codes/
   host:port like `example.com:8080` — still gets `https://` prepended.
 - **WiFi payloads follow the de-facto `WIFI:T:...;S:...;P:...;;` format.**
   It works on Android and iOS, but it is not an official standard, so a
-  rare scanner app may not recognise it. Passwords are validated before
+  rare scanner app may not recognise it. `--wifi-hidden` (new in
+  v1.14.0) adds the de-facto `H:true` field for a hidden SSID, so the
+  phone probes for the network by name. Passwords are validated before
   encoding: WPA needs 8–63 characters, WEP needs 5/13 ASCII characters or
   10/26 hex digits, SSIDs are at most 32 bytes in UTF-8 (multibyte
   characters count for more than one), and control characters
@@ -288,6 +320,12 @@ python qr_generator.py --batch tables.txt --out-dir codes/
 
 ## Changelog
 
+- **v1.14.0** — `--wifi-hidden` (hidden-SSID `H:true` field for
+  `--wifi`); `--contact` MECARD contact cards (`--contact-phone`,
+  `--contact-email`, `--contact-org`, `--contact-title`,
+  `--contact-url`, `--contact-address`, `--contact-note`); alpha
+  colours (`#00000000`, `rgba(...)`, ...) are rejected instead of
+  rendering invisible SVG modules.
 - **v1.13.0** — `--border-radius FRACTION` (rounded dark modules,
   0–0.5 of a module, exposed corners only, PNG and SVG); SVG
   `--fill-color`/`--back-color` now actually render (they were
