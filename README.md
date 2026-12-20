@@ -2,7 +2,7 @@
 
 A small, dependency-light command-line tool that generates a QR code **PNG
 or SVG** from plain text, a URL, WiFi credentials, an email address, an SMS
-number, a map location, a vCard or MECARD contact, or a calendar event. Offline, no accounts, no keys.
+number, a phone or WhatsApp number, a map location, a vCard or MECARD contact, or a calendar event. Offline, no accounts, no keys.
 
 ## Install
 
@@ -35,8 +35,14 @@ python qr_generator.py --email hello@example.com --out mail.png
 python qr_generator.py --email hello@example.com --email-subject "Say hi" --email-body "Hello!" --out mail.png
 
 # SMS — scanning the code opens the SMS composer addressed to the number
-python qr_generator.py --sms "+62 813-8284-2626" --out sms.png
-python qr_generator.py --sms "+62 813-8284-2626" --sms-body "Hello, this is me!" --out sms.png
+python qr_generator.py --sms "+1 555-010-2030" --out sms.png
+python qr_generator.py --sms "+1 555-010-2030" --sms-body "Hello, this is me!" --out sms.png
+
+# Phone / WhatsApp (new in v1.15.0) — scanning opens the dialler / a WhatsApp chat
+# (separators are stripped; WhatsApp needs the full international number)
+python qr_generator.py --phone "+1 555-010-2030" --out call.png
+python qr_generator.py --whatsapp "+1 555-010-2030" --out wa.png
+python qr_generator.py --whatsapp "+1 555-010-2030" --whatsapp-text "Hello, this is me!" --out wa.png
 
 # vCard contact — scanning the code adds the contact to the phone
 python qr_generator.py --vcard "Ada Lovelace" --vcard-phone "+44 20 7946 0958" --vcard-email ada@example.com --vcard-org "Analytical Engines" --out ada.png
@@ -102,6 +108,9 @@ python qr_generator.py --text "Hello, world!" --border-radius 0.3 --format svg -
 | `--email-body BODY` | Body text for `--email` (percent-encoded into the link) | — |
 | `--sms NUMBER` | Phone number to encode as an `SMSTO:` link (digits, spaces, dashes, parentheses, leading `+`) | — |
 | `--sms-body TEXT` | Message text for `--sms` (percent-encoded into the link) | — |
+| `--phone NUMBER` | Phone number to encode as a `tel:` link (separators stripped, leading `+` kept; 3–15 digits, so short codes work) | — |
+| `--whatsapp NUMBER` | WhatsApp number in full international format to encode as a `https://wa.me/<digits>` link (separators and leading `+` stripped; 7–15 digits) | — |
+| `--whatsapp-text TEXT` | Message text for `--whatsapp` (percent-encoded into the link as `?text=`) | — |
 | `--geo LAT,LON` | Map location to encode as a `geo:` link (latitude -90..90, longitude -180..180) | — |
 | `--geo-label TEXT` | Place name for `--geo` (percent-encoded as `?q=`, so the map shows the name as well as the pin) | — |
 | `--vcard NAME` | Contact name to encode as a vCard 3.0 contact card | — |
@@ -141,11 +150,11 @@ python qr_generator.py --text "Hello, world!" --border-radius 0.3 --format svg -
 | `--out-dir DIR` | Output directory for `--batch` mode (created if needed) | `qr-batch` |
 | `--version` | Print version and exit | — |
 
-Exactly one of `--text`, `--url`, `--wifi`, `--email`, `--sms`, `--geo`, `--vcard`, `--contact`, `--calendar`, or `--batch` is required.
-`--batch` cannot be combined with `--text`/`--url`/`--wifi`/`--email`/`--sms`/`--geo`/`--vcard`/`--contact`/`--calendar` or with
+Exactly one of `--text`, `--url`, `--wifi`, `--email`, `--sms`, `--phone`, `--whatsapp`, `--geo`, `--vcard`, `--contact`, `--calendar`, or `--batch` is required.
+`--batch` cannot be combined with `--text`/`--url`/`--wifi`/`--email`/`--sms`/`--phone`/`--whatsapp`/`--geo`/`--vcard`/`--contact`/`--calendar` or with
 `--out` (use `--out-dir` instead). `--password`/`--auth`/`--wifi-hidden` only apply with
 `--wifi`, `--email-subject`/`--email-body` only with `--email`, `--sms-body`
-only with `--sms`, `--geo-label`
+only with `--sms`, `--whatsapp-text` only with `--whatsapp`, `--geo-label`
 only with `--geo`, the
 `--vcard-*` fields only with `--vcard`, the
 `--contact-*` fields only with `--contact`, and the
@@ -271,6 +280,20 @@ python qr_generator.py --batch tables.txt --out-dir codes/
   exactly as given, so what is typed is what gets dialled. The body
   is percent-encoded, so spaces, newlines, `:` and `&` survive as
   literal text.
+- **Phone and WhatsApp payloads are `tel:` / `wa.me` links.**
+  `--phone NUMBER` (new in v1.15.0) encodes `tel:<number>` so scanning
+  opens the dialler; `--whatsapp NUMBER` encodes
+  `https://wa.me/<digits>` so scanning opens a WhatsApp chat, with
+  `--whatsapp-text` pre-filling the message (`?text=`, percent-encoded).
+  Unlike `--sms` (kept verbatim), separators — spaces, dashes,
+  parentheses, dots — are stripped in both modes, and a leading `+` is
+  kept for `tel:` but dropped for `wa.me`, which takes digits only.
+  Letters and other junk are rejected, as are unbalanced parentheses
+  and digit counts outside 3–15 (`--phone`, so short codes like `112`
+  work) / 7–15 (`--whatsapp`, a full international number — country
+  code first, e.g. `62...` for Indonesia, not `08...`); bad numbers
+  exit 2. The tool cannot check that a number is actually registered
+  on WhatsApp.
 - **vCard payloads follow vCard 3.0.** `--vcard NAME` writes `N` (last
   word as family name) and `FN`, plus `ORG`, `TITLE`, one `TEL;TYPE=CELL`
   line per `--vcard-phone`, `EMAIL` and `URL` when given. Values are
@@ -320,6 +343,10 @@ python qr_generator.py --batch tables.txt --out-dir codes/
 
 ## Changelog
 
+- **v1.15.0** — `--phone` (`tel:` call QR codes) and `--whatsapp` /
+  `--whatsapp-text` (`https://wa.me/` chat QR codes with an optional
+  pre-filled message); calendar `DTSTART`/`DTEND` years below 1000 are
+  now zero-padded (`09990102`, not the invalid 7-digit `9990102`).
 - **v1.14.0** — `--wifi-hidden` (hidden-SSID `H:true` field for
   `--wifi`); `--contact` MECARD contact cards (`--contact-phone`,
   `--contact-email`, `--contact-org`, `--contact-title`,

@@ -8,7 +8,9 @@ Usage:
     python qr_generator.py --wifi "Hidden Net" --password "s3cr3t!" --wifi-hidden --out wifi-hidden.png
     python qr_generator.py --contact "Ada Lovelace" --contact-phone "+44 20 7946 0958" --contact-email ada@example.com --out ada-mecard.png
     python qr_generator.py --email hello@example.com --email-subject "Hi" --email-body "Hello!" --out mail.png
-    python qr_generator.py --sms "+62 813-8284-2626" --sms-body "Hello!" --out sms.png
+    python qr_generator.py --sms "+1 555-010-2030" --sms-body "Hello!" --out sms.png
+    python qr_generator.py --phone "+1 555-010-2030" --out call.png
+    python qr_generator.py --whatsapp "+1 555-010-2030" --whatsapp-text "Hello!" --out wa.png
     python qr_generator.py --geo "37.7749,-122.4194" --out sf.png
     python qr_generator.py --geo "37.7749,-122.4194" --geo-label "San Francisco" --out sf.png
     python qr_generator.py --vcard "Ada Lovelace" --vcard-phone "+44 20 7946 0958" --vcard-email ada@example.com --vcard-org "Analytical Engines" --out ada.png
@@ -45,7 +47,7 @@ from PIL import Image, ImageColor, ImageDraw
 from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, ERROR_CORRECT_Q
 from qrcode.exceptions import DataOverflowError
 
-__version__ = "1.14.0"
+__version__ = "1.15.0"
 
 # Quiet-zone (margin) width around the code, in modules. The QR spec
 # recommends 4; 0 is allowed for tight layouts (the surrounding page
@@ -355,6 +357,96 @@ def build_sms_payload(number: str, body: str | None = None) -> str:
     return f"SMSTO:{number}:{quote(body, safe='')}"
 
 
+# A phone/WhatsApp number is digits with the separators people
+# actually write: spaces, dashes, parentheses and dots, plus a
+# leading "+" for an international number. Anything else (letters,
+# "*", "#", ":", ";", "/", an extension, ...) is rejected. Unlike
+# --sms, which keeps the number verbatim, --phone/--whatsapp strip
+# the separators: a tel: URI / wa.me link wants the bare digits
+# (tel: keeps the leading "+"; wa.me takes digits only, so the "+"
+# is dropped there too).
+_PHONE_NUMBER_RE = re.compile(r"^\+?[0-9(][0-9 ().-]*[0-9)]$")
+# E.164 caps a full international number at 15 digits. The floor
+# differs by mode: tel: also dials short codes (112, 911, ...), so
+# 3 digits suffice there, while a wa.me number is a full
+# international number (country code + subscriber number), so
+# anything under 7 digits cannot be one.
+MAX_PHONE_DIGITS = 15
+MIN_PHONE_DIGITS = 3
+MIN_WHATSAPP_DIGITS = 7
+
+
+def _normalise_phone_number(number: str, flag: str,
+                            min_digits: int) -> tuple[bool, str]:
+    """Validate *number* for --phone/--whatsapp.
+
+    Returns ``(has_plus, digits)`` with every separator stripped.
+    Raises ValueError naming *flag* for letters or other junk, an
+    unbalanced parenthesis, or a digit count outside
+    *min_digits*..MAX_PHONE_DIGITS.
+    """
+    number = number.strip()
+    if not number:
+        raise ValueError(f"{flag} number must not be empty")
+    if not _PHONE_NUMBER_RE.match(number):
+        raise ValueError(
+            f"{flag} number must be a phone number (digits, spaces, "
+            f"dashes, parentheses, dots and a leading '+'; "
+            f"got {number!r})"
+        )
+    depth = 0
+    for ch in number:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                break
+    if depth != 0:
+        raise ValueError(
+            f"{flag} number has unbalanced parentheses (got {number!r})"
+        )
+    digits = "".join(ch for ch in number if ch.isdigit())
+    if not min_digits <= len(digits) <= MAX_PHONE_DIGITS:
+        raise ValueError(
+            f"{flag} number must have {min_digits}-{MAX_PHONE_DIGITS} "
+            f"digits (got {len(digits)} in {number!r})"
+        )
+    return number.startswith("+"), digits
+
+
+def build_phone_payload(number: str) -> str:
+    """Build a ``tel:`` payload for a call QR code.
+
+    Scanning the code opens the phone's dialler with *number*
+    ready to call. Separators (spaces, dashes, parentheses, dots)
+    are stripped and a leading ``+`` is kept, so
+    ``"+1 555-010-2030"`` becomes ``tel:+15550102030``.
+    """
+    has_plus, digits = _normalise_phone_number(
+        number, "--phone", MIN_PHONE_DIGITS)
+    return f"tel:{'+' if has_plus else ''}{digits}"
+
+
+def build_whatsapp_payload(number: str, text: str | None = None) -> str:
+    """Build a ``https://wa.me/<digits>`` payload for a WhatsApp QR code.
+
+    Scanning the code opens a WhatsApp chat with *number*, which
+    should be in full international format (country code first,
+    e.g. ``62...`` for Indonesia): wa.me takes digits only, so
+    separators and a leading ``+`` are stripped. With *text* the
+    chat opens with the message pre-filled (``?text=``,
+    percent-encoded so spaces, newlines, ``&`` and ``?`` survive
+    as literal text).
+    """
+    _has_plus, digits = _normalise_phone_number(
+        number, "--whatsapp", MIN_WHATSAPP_DIGITS)
+    payload = f"https://wa.me/{digits}"
+    if text:
+        payload += f"?text={quote(text, safe='')}"
+    return payload
+
+
 def build_geo_payload(coords: str, label: str | None = None) -> str:
     """Build a ``geo:`` payload for a map-location QR code.
 
@@ -586,6 +678,18 @@ def _parse_calendar_datetime(value: str, flag: str) -> datetime:
     )
 
 
+def _format_ical_datetime(value: datetime) -> str:
+    """Format *value* as iCalendar ``YYYYMMDDTHHMMSS``.
+
+    Formatted by hand, not strftime("%Y..."): %Y is not zero-padded
+    for years below 1000 on common platforms, so a start like
+    0999-01-02 used to land in the payload as the invalid 7-digit
+    date ``9990102`` instead of ``09990102``.
+    """
+    return (f"{value.year:04d}{value.month:02d}{value.day:02d}"
+            f"T{value.hour:02d}{value.minute:02d}{value.second:02d}")
+
+
 def escape_ical_text(value: str) -> str:
     """Escape an iCalendar TEXT value: backslash, newline, ';' and ','.
 
@@ -638,9 +742,9 @@ def build_calendar_payload(summary: str, start: str | None,
             raise ValueError(f"{flag} must not contain control characters")
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0",
              "PRODID:-//qr-code-generator//EN", "BEGIN:VEVENT",
-             f"DTSTART:{start_dt.strftime('%Y%m%dT%H%M%S')}"]
+             f"DTSTART:{_format_ical_datetime(start_dt)}"]
     if end_dt is not None:
-        lines.append(f"DTEND:{end_dt.strftime('%Y%m%dT%H%M%S')}")
+        lines.append(f"DTEND:{_format_ical_datetime(end_dt)}")
     lines.append(f"SUMMARY:{escape_ical_text(summary)}")
     if location:
         lines.append(f"LOCATION:{escape_ical_text(location)}")
@@ -701,7 +805,7 @@ def normalise_url(url: str) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="qr_generator.py",
-        description="Generate a QR code PNG or SVG from text, a URL, WiFi credentials, an email address, an SMS number, a map location, a vCard or MECARD contact, or a calendar event.",
+        description="Generate a QR code PNG or SVG from text, a URL, WiFi credentials, an email address, an SMS number, a phone or WhatsApp number, a map location, a vCard or MECARD contact, or a calendar event.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
@@ -715,6 +819,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help="phone number to encode as an SMSTO: link "
                              "(scanning opens the SMS composer; add a "
                              "pre-filled message with --sms-body)")
+    source.add_argument("--phone", metavar="NUMBER",
+                        help="phone number to encode as a tel: link "
+                             "(scanning opens the dialler; separators "
+                             "are stripped, a leading '+' is kept)")
+    source.add_argument("--whatsapp", metavar="NUMBER",
+                        help="WhatsApp number in full international "
+                             "format to encode as a https://wa.me/ "
+                             "link (scanning opens the chat; add a "
+                             "pre-filled message with --whatsapp-text)")
     source.add_argument("--geo", metavar="LAT,LON",
                         help="map location to encode as a geo: link "
                              "(e.g. --geo \"37.7749,-122.4194\"; add a "
@@ -742,7 +855,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="batch mode: read one payload per line from "
                              "FILE (blank lines and #-comments skipped) and "
                              "write one QR code per line into --out-dir; "
-                             "cannot be combined with --text/--url/--wifi/--email/--sms/--geo/--vcard/--contact/--calendar "
+                             "cannot be combined with --text/--url/--wifi/--email/--sms/--phone/--whatsapp/--geo/--vcard/--contact/--calendar "
                              "or --out")
     parser.add_argument("--out-dir", metavar="DIR", default=None,
                         help="output directory for --batch mode "
@@ -768,6 +881,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="message text for --sms (percent-encoded into "
                              "the SMSTO: link, so spaces, newlines and ':' "
                              "survive as literal text)")
+    parser.add_argument("--whatsapp-text", metavar="TEXT", default=None,
+                        help="message text for --whatsapp (percent-encoded "
+                             "into the wa.me link as ?text=, so spaces, "
+                             "newlines and '&' survive as literal text)")
     parser.add_argument("--geo-label", metavar="TEXT", default=None,
                         help="place name for --geo (percent-encoded into "
                              "the geo: link as ?q=, so the map shows the "
@@ -896,6 +1013,10 @@ def resolve_payload(args: argparse.Namespace) -> str:
                                     args.email_body)
     if args.sms is not None:
         return build_sms_payload(args.sms, args.sms_body)
+    if args.phone is not None:
+        return build_phone_payload(args.phone)
+    if args.whatsapp is not None:
+        return build_whatsapp_payload(args.whatsapp, args.whatsapp_text)
     if args.geo is not None:
         return build_geo_payload(args.geo, args.geo_label)
     if args.vcard is not None:
@@ -1440,20 +1561,21 @@ def main(argv: list[str] | None = None) -> int:
     has_source = (args.text is not None or args.url is not None
                   or args.wifi is not None or args.email is not None
                   or args.sms is not None
+                  or args.phone is not None or args.whatsapp is not None
                   or args.geo is not None or args.vcard is not None
                   or args.contact is not None
                   or args.calendar is not None)
     if args.batch is not None:
         if has_source:
             print("error: --batch cannot be combined with "
-                  "--text/--url/--wifi/--email/--sms/--geo/--vcard/--contact/--calendar", file=sys.stderr)
+                  "--text/--url/--wifi/--email/--sms/--phone/--whatsapp/--geo/--vcard/--contact/--calendar", file=sys.stderr)
             return 2
         if args.out is not None:
             print("error: --batch writes into a directory; use --out-dir "
                   "instead of --out", file=sys.stderr)
             return 2
     elif not has_source:
-        print("error: one of --text, --url, --wifi, --email, --sms, --geo, --vcard, --contact, --calendar or "
+        print("error: one of --text, --url, --wifi, --email, --sms, --phone, --whatsapp, --geo, --vcard, --contact, --calendar or "
               "--batch is required",
               file=sys.stderr)
         return 2
@@ -1475,6 +1597,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.sms is None and args.sms_body is not None:
         print("error: --sms-body only applies with --sms",
+              file=sys.stderr)
+        return 2
+    if args.whatsapp is None and args.whatsapp_text is not None:
+        print("error: --whatsapp-text only applies with --whatsapp",
               file=sys.stderr)
         return 2
     if args.geo is None and args.geo_label is not None:
@@ -1564,11 +1690,13 @@ def main(argv: list[str] | None = None) -> int:
         payload = resolve_payload(args)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        # A bad --calendar input (missing/unparseable --cal-start, an
-        # end before the start, ...) is an argument error, exit 2 like
-        # the other --cal-* misuse errors above; other payload errors
-        # keep their existing exit 1.
-        return 2 if args.calendar is not None else 1
+        # A bad --calendar/--phone/--whatsapp input (missing or
+        # unparseable --cal-start, an end before the start, a number
+        # with letters or the wrong digit count, ...) is an argument
+        # error, exit 2 like the other misuse errors above; other
+        # payload errors keep their existing exit 1.
+        return 2 if (args.calendar is not None or args.phone is not None
+                     or args.whatsapp is not None) else 1
     try:
         version, effective_ec = resolve_version_and_ec(
             payload, error_correction, args.qr_version, args.ecc_boost)

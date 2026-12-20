@@ -564,21 +564,21 @@ class TestSmsPayload(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_number_only(self):
-        self.assertEqual(qg.build_sms_payload("+6281382842626"),
-                         "SMSTO:+6281382842626")
+        self.assertEqual(qg.build_sms_payload("+15550102030"),
+                         "SMSTO:+15550102030")
 
     def test_number_kept_verbatim(self):
         # Spaces, dashes and parentheses are dialling separators: the
         # number is kept as given, so what is typed is what is dialled.
-        self.assertEqual(qg.build_sms_payload("+62 813-8284-2626"),
-                         "SMSTO:+62 813-8284-2626")
+        self.assertEqual(qg.build_sms_payload("+1 555-010-2030"),
+                         "SMSTO:+1 555-010-2030")
         self.assertEqual(qg.build_sms_payload("(021) 123-4567"),
                          "SMSTO:(021) 123-4567")
 
     def test_body_is_percent_encoded(self):
         self.assertEqual(
-            qg.build_sms_payload("+62 813-8284-2626", "Hello!"),
-            "SMSTO:+62 813-8284-2626:Hello%21")
+            qg.build_sms_payload("+1 555-010-2030", "Hello!"),
+            "SMSTO:+1 555-010-2030:Hello%21")
         # ":", "&", "?" and newlines must not break the payload.
         self.assertEqual(
             qg.build_sms_payload("+1", "Meet at 5:30 & bring snacks?"),
@@ -605,7 +605,7 @@ class TestSmsPayload(unittest.TestCase):
     def test_cli_sms_end_to_end(self):
         out = str(self.dir / "sms.png")
         code, stdout, err = run_cli(
-            "--sms", "+62 813-8284-2626", "--sms-body", "Hello!",
+            "--sms", "+1 555-010-2030", "--sms-body", "Hello!",
             "--out", out)
         self.assertEqual(code, 0, msg=err)
         self.assertIn("QR code written", stdout)
@@ -617,7 +617,7 @@ class TestSmsPayload(unittest.TestCase):
         # and --fill-color/--back-color.
         out = str(self.dir / "sms.svg")
         code, stdout, err = run_cli(
-            "--sms", "+62 813-8284-2626", "--sms-body", "Hi",
+            "--sms", "+1 555-010-2030", "--sms-body", "Hi",
             "--format", "svg", "--error-correction", "H",
             "--fill-color", "#1a2b3c", "--back-color", "#f5f0e6",
             "--out", out)
@@ -631,7 +631,7 @@ class TestSmsPayload(unittest.TestCase):
     def test_cli_sms_with_logo(self):
         out = str(self.dir / "sms-logo.png")
         code, stdout, err = run_cli(
-            "--sms", "+62 813-8284-2626", "--sms-body", "Hi",
+            "--sms", "+1 555-010-2030", "--sms-body", "Hi",
             "--logo", str(self.logo), "--out", out)
         self.assertEqual(code, 0, msg=err)
         self.assertIn("raised to H", err)
@@ -1682,3 +1682,142 @@ class TestBorderRadius(unittest.TestCase):
             text = (out_dir / name).read_text(encoding="utf-8")
             self.assertIn("<path ", text)
             self.assertIn("A0.3 0.3", text)
+
+
+class TestPhoneAndWhatsappPayload(unittest.TestCase):
+    """--phone / --whatsapp [--whatsapp-text] (v1.15.0)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_phone_payload_strips_separators_keeps_plus(self):
+        self.assertEqual(qg.build_phone_payload("+1 555-010-2030"),
+                         "tel:+15550102030")
+        self.assertEqual(qg.build_phone_payload("(021) 123.4567"),
+                         "tel:0211234567")
+        # Short codes dial fine over tel:.
+        self.assertEqual(qg.build_phone_payload("112"), "tel:112")
+
+    def test_whatsapp_payload_digits_only(self):
+        self.assertEqual(qg.build_whatsapp_payload("+1 555-010-2030"),
+                         "https://wa.me/15550102030")
+        self.assertEqual(
+            qg.build_whatsapp_payload("+1 (555) 010.2030"),
+            "https://wa.me/15550102030")
+
+    def test_whatsapp_text_is_percent_encoded(self):
+        self.assertEqual(
+            qg.build_whatsapp_payload("+1 555-010-2030", "Hello!"),
+            "https://wa.me/15550102030?text=Hello%21")
+        # "&", "?", spaces and newlines must not break the link.
+        self.assertEqual(
+            qg.build_whatsapp_payload("15550102030",
+                                      "Halo & apa kabar?\nBaik"),
+            "https://wa.me/15550102030"
+            "?text=Halo%20%26%20apa%20kabar%3F%0ABaik")
+        # An empty text is no text, not a bare "?text=".
+        self.assertEqual(qg.build_whatsapp_payload("15550102030", ""),
+                         "https://wa.me/15550102030")
+
+    def test_number_validation(self):
+        for builder, flag in ((qg.build_phone_payload, "--phone"),
+                              (qg.build_whatsapp_payload, "--whatsapp")):
+            for bad in ("", "   ", "abc", "+62abc", "123*456", "123#456",
+                        "123:456", "123;456", "123/456", "+", "++62",
+                        "62+813", "-15550102030", "(62 813",
+                        "62) 813(", "1" * 16):
+                with self.subTest(flag=flag, number=bad):
+                    with self.assertRaisesRegex(
+                            ValueError,
+                            "must be a phone number|must not be empty|"
+                            "unbalanced|digits"):
+                        builder(bad)
+
+    def test_digit_count_bounds(self):
+        # tel: floor is a 3-digit short code; wa.me needs a full
+        # international number, so under 7 digits is rejected there
+        # even though the same digits are fine for --phone.
+        with self.assertRaisesRegex(ValueError, "3-15 digits"):
+            qg.build_phone_payload("12")
+        with self.assertRaisesRegex(ValueError, "7-15 digits"):
+            qg.build_whatsapp_payload("123456")
+        self.assertEqual(qg.build_whatsapp_payload("1234567"),
+                         "https://wa.me/1234567")
+        # E.164 ceiling: 15 digits ok, 16 rejected (both modes).
+        self.assertEqual(qg.build_phone_payload("+" + "1" * 15),
+                         "tel:+" + "1" * 15)
+        with self.assertRaisesRegex(ValueError, "digits"):
+            qg.build_whatsapp_payload("1" * 16)
+
+    def test_cli_phone_and_whatsapp_end_to_end(self):
+        for argv, name in (
+                (("--phone", "+1 555-010-2030"), "call.png"),
+                (("--whatsapp", "+1 555-010-2030",
+                  "--whatsapp-text", "Hello!"), "wa.png")):
+            out = str(self.dir / name)
+            code, stdout, err = run_cli(*argv, "--out", out)
+            self.assertEqual(code, 0, msg=err)
+            self.assertIn("QR code written", stdout)
+            with Image.open(out) as img:
+                img.verify()
+
+    def test_cli_bad_number_exits_2_no_file(self):
+        for argv in (("--phone", "not-a-number"),
+                     ("--phone", "12"),
+                     ("--whatsapp", "+62-abc-defg"),
+                     ("--whatsapp", "123")):
+            with self.subTest(argv=argv):
+                out = self.dir / "x.png"
+                code, _, err = run_cli(*argv, "--out", str(out))
+                self.assertEqual(code, 2, msg=err)
+                self.assertIn("error:", err)
+                self.assertFalse(out.exists())
+
+    def test_cli_whatsapp_text_needs_whatsapp(self):
+        for argv in (("--text", "hi", "--whatsapp-text", "Hello"),
+                     ("--phone", "+15550102030",
+                      "--whatsapp-text", "Hello")):
+            with self.subTest(argv=argv):
+                code, _, err = run_cli(*argv, "--out",
+                                       str(self.dir / "x.png"))
+                self.assertEqual(code, 2)
+                self.assertIn(
+                    "--whatsapp-text only applies with --whatsapp", err)
+
+    def test_cli_phone_whatsapp_conflict_with_other_modes(self):
+        for argv in (("--phone", "+15550102030", "--text", "hi"),
+                     ("--whatsapp", "15550102030",
+                      "--phone", "+15550102030"),
+                     ("--whatsapp", "15550102030", "--sms", "+62")):
+            with self.subTest(argv=argv):
+                code, _, err = run_cli(*argv, "--out",
+                                       str(self.dir / "x.png"))
+                self.assertEqual(code, 2)
+                self.assertIn("not allowed with", err)
+        batch = self.dir / "payloads.txt"
+        batch.write_text("hello\n", encoding="utf-8")
+        for flag in ("--phone", "--whatsapp"):
+            code, _, err = run_cli("--batch", str(batch),
+                                   flag, "+15550102030")
+            self.assertEqual(code, 2)
+            self.assertIn("cannot be combined", err)
+
+
+class TestCalendarYearZeroPadding(unittest.TestCase):
+    """Regression (v1.15.0): strftime %Y is not zero-padded below
+    year 1000, so DTSTART for 0999-01-02 came out as the invalid
+    7-digit date 9990102 instead of 09990102."""
+
+    def test_year_below_1000_is_zero_padded(self):
+        payload = qg.build_calendar_payload(
+            "Old", "0999-01-02T03:04", end="0999-01-02T04:05:06")
+        self.assertIn("DTSTART:09990102T030400", payload)
+        self.assertIn("DTEND:09990102T040506", payload)
+
+    def test_modern_year_unchanged(self):
+        payload = qg.build_calendar_payload("Now", "2026-12-25T10:00")
+        self.assertIn("DTSTART:20261225T100000", payload)
