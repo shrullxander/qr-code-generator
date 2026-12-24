@@ -11,6 +11,9 @@ Usage:
     python qr_generator.py --sms "+1 555-010-2030" --sms-body "Hello!" --out sms.png
     python qr_generator.py --phone "+1 555-010-2030" --out call.png
     python qr_generator.py --whatsapp "+1 555-010-2030" --whatsapp-text "Hello!" --out wa.png
+    python qr_generator.py --bitcoin bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4 --btc-amount 0.001 --btc-label "Coffee" --out btc.png
+    python qr_generator.py --ethereum 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045 --eth-amount 0.01 --out eth.png
+    python qr_generator.py --ethereum 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045 --eth-token 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48 --eth-token-decimals 6 --eth-amount 25 --out usdc.png
     python qr_generator.py --geo "37.7749,-122.4194" --out sf.png
     python qr_generator.py --geo "37.7749,-122.4194" --geo-label "San Francisco" --out sf.png
     python qr_generator.py --vcard "Ada Lovelace" --vcard-phone "+44 20 7946 0958" --vcard-email ada@example.com --vcard-org "Analytical Engines" --out ada.png
@@ -35,6 +38,7 @@ Requires Python 3.10+ and the packages in requirements.txt (qrcode, Pillow).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import math
 import os
 import re
@@ -47,7 +51,7 @@ from PIL import Image, ImageColor, ImageDraw
 from qrcode.constants import ERROR_CORRECT_H, ERROR_CORRECT_L, ERROR_CORRECT_M, ERROR_CORRECT_Q
 from qrcode.exceptions import DataOverflowError
 
-__version__ = "1.15.0"
+__version__ = "1.16.0"
 
 # Quiet-zone (margin) width around the code, in modules. The QR spec
 # recommends 4; 0 is allowed for tight layouts (the surrounding page
@@ -441,9 +445,275 @@ def build_whatsapp_payload(number: str, text: str | None = None) -> str:
     """
     _has_plus, digits = _normalise_phone_number(
         number, "--whatsapp", MIN_WHATSAPP_DIGITS)
+    if digits.startswith("0"):
+        # wa.me wants the full international number: a local number
+        # with its trunk "0" (e.g. Indonesian 0812...) used to pass
+        # validation and encode https://wa.me/0812..., which
+        # WhatsApp rejects — the country code replaces the 0.
+        raise ValueError(
+            "--whatsapp number must be in full international format "
+            f"(country code first, no leading '0'; got {number.strip()!r} "
+            "— e.g. 62812... for Indonesia, not 0812...)")
     payload = f"https://wa.me/{digits}"
     if text:
         payload += f"?text={quote(text, safe='')}"
+    return payload
+
+
+# --- Crypto payment payloads: BIP21 (bitcoin:) and EIP-681 (ethereum:) ---
+#
+# Amounts are parsed as decimal strings, never floats: 0.1 BTC in
+# binary floating point is not 0.1, and a payment QR must request
+# exactly what was typed. The fractional-digit caps are the assets'
+# own precision (BTC: 8, satoshis; ETH: 18, wei; an ERC-20 token:
+# its --eth-token-decimals), so an amount that cannot be represented
+# exactly is rejected instead of rounded.
+_AMOUNT_RE = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
+MAX_BTC_AMOUNT = 21_000_000  # the total BTC supply cap
+MAX_TOKEN_DECIMALS = 36
+
+
+def _parse_positive_amount(value: str, flag: str,
+                           max_fraction_digits: int) -> str:
+    """Validate a positive decimal amount; return it normalised.
+
+    Normalised = trailing fractional zeros (and a then-bare dot)
+    stripped, so "0.1000" encodes as "0.1". Zero, negatives, signs,
+    exponents, thousands separators and more fractional digits than
+    the asset supports are all rejected.
+    """
+    value = value.strip()
+    if len(value) > 78 or not _AMOUNT_RE.match(value):
+        raise ValueError(
+            f"{flag} must be a positive decimal amount like 0.001 "
+            f"(got {value!r})")
+    whole, _, fraction = value.partition(".")
+    if len(fraction) > max_fraction_digits:
+        raise ValueError(
+            f"{flag} supports at most {max_fraction_digits} decimal "
+            f"places (got {value!r}); a smaller amount cannot be "
+            "represented exactly")
+    if int(whole) == 0 and not fraction.strip("0"):
+        raise ValueError(f"{flag} must be greater than zero (got {value!r})")
+    fraction = fraction.rstrip("0")
+    return whole + (f".{fraction}" if fraction else "")
+
+
+def _amount_to_base_units(normalised: str, decimals: int) -> int:
+    """Exact integer base units (wei / token units) of a normalised
+    decimal amount string from _parse_positive_amount."""
+    whole, _, fraction = normalised.partition(".")
+    return int(whole) * 10 ** decimals + int(fraction.ljust(decimals, "0") or 0)
+
+
+# Base58Check (legacy P2PKH "1..." / P2SH "3...", testnet "m/n/2..."):
+# 1 version byte + 20 payload bytes + 4 checksum bytes (first 4 of the
+# double SHA-256). The checksum is verified, so a typo'd address is
+# rejected instead of encoding a payment to nowhere.
+_BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_BASE58_VERSIONS = frozenset({0x00, 0x05, 0x6F, 0xC4})
+
+
+def _is_base58check_address(address: str) -> bool:
+    if not 26 <= len(address) <= 35:
+        return False
+    number = 0
+    for ch in address:
+        digit = _BASE58_ALPHABET.find(ch)
+        if digit == -1:
+            return False
+        number = number * 58 + digit
+    raw = number.to_bytes((number.bit_length() + 7) // 8, "big") if number else b""
+    # Leading "1"s are leading zero bytes the integer form drops.
+    raw = b"\x00" * (len(address) - len(address.lstrip("1"))) + raw
+    if len(raw) != 25 or raw[0] not in _BASE58_VERSIONS:
+        return False
+    checksum = hashlib.sha256(hashlib.sha256(raw[:21]).digest()).digest()[:4]
+    return raw[21:] == checksum
+
+
+# Bech32 / Bech32m SegWit addresses (BIP173 / BIP350): "bc1q..."
+# (v0, bech32), "bc1p..." (v1 Taproot, bech32m), testnet "tb1...",
+# regtest "bcrt1...". All-lower or all-upper case, never mixed.
+_BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_BECH32_HRPS = ("bc", "tb", "bcrt")
+
+
+def _bech32_polymod(values: list[int]) -> int:
+    generator = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+    chk = 1
+    for value in values:
+        top = chk >> 25
+        chk = ((chk & 0x1FFFFFF) << 5) ^ value
+        for i in range(5):
+            if (top >> i) & 1:
+                chk ^= generator[i]
+    return chk
+
+
+def _is_bech32_address(address: str) -> bool:
+    if address.lower() != address and address.upper() != address:
+        return False  # mixed case is invalid (BIP173)
+    lowered = address.lower()
+    hrp, sep, data = lowered.rpartition("1")
+    if not sep or hrp not in _BECH32_HRPS or len(data) < 6:
+        return False
+    try:
+        values = [_BECH32_CHARSET.index(ch) for ch in data]
+    except ValueError:
+        return False
+    witness_version = values[0]
+    if witness_version > 16:
+        return False
+    expanded = [ord(ch) >> 5 for ch in hrp] + [0] \
+        + [ord(ch) & 31 for ch in hrp]
+    # v0 uses the bech32 constant, v1+ the bech32m constant (BIP350).
+    expected = 1 if witness_version == 0 else 0x2BC830A3
+    if _bech32_polymod(expanded + values) != expected:
+        return False
+    # Witness program: data minus version and 6 checksum chars,
+    # regrouped 5-bit -> 8-bit with no padding allowed.
+    program_bits = values[1:-6]
+    acc = bits = 0
+    program = bytearray()
+    for value in program_bits:
+        acc = (acc << 5) | value
+        bits += 5
+        while bits >= 8:
+            bits -= 8
+            program.append((acc >> bits) & 0xFF)
+    if bits >= 5 or (acc << (8 - bits)) & 0xFF:
+        return False
+    if not 2 <= len(program) <= 40:
+        return False
+    if witness_version == 0:
+        # P2WPKH (20 bytes) or P2WSH (32 bytes), 90-char cap (BIP173).
+        return len(program) in (20, 32) and len(address) <= 90
+    if witness_version == 1:
+        return len(program) == 32  # Taproot P2TR
+    return True
+
+
+def _validate_bitcoin_address(address: str) -> str:
+    address = address.strip()
+    if not address:
+        raise ValueError("--bitcoin address must not be empty")
+    if _is_base58check_address(address) or _is_bech32_address(address):
+        return address
+    raise ValueError(
+        f"--bitcoin must be a valid Bitcoin address (base58check "
+        f"'1...'/'3...' or bech32 'bc1...', checksum verified; "
+        f"got {address!r})")
+
+
+def build_bitcoin_payload(address: str, amount: str | None = None,
+                          label: str | None = None,
+                          message: str | None = None) -> str:
+    """Build a BIP21 ``bitcoin:`` payment payload.
+
+    ``bitcoin:<address>[?amount=<BTC>&label=<label>&message=<msg>]``
+    — scanning opens a wallet with the payment pre-filled. The
+    address checksum is verified (base58check and bech32/bech32m),
+    the amount is a positive decimal in BTC with at most 8 decimal
+    places (satoshi precision) and no more than the 21M supply cap,
+    and label/message are percent-encoded so ``&``/``?``/spaces
+    survive as literal text.
+    """
+    address = _validate_bitcoin_address(address)
+    params = []
+    if amount is not None:
+        normalised = _parse_positive_amount(amount, "--btc-amount", 8)
+        if float(normalised) > MAX_BTC_AMOUNT:
+            raise ValueError(
+                f"--btc-amount must not exceed {MAX_BTC_AMOUNT} BTC "
+                f"(the total supply; got {amount.strip()!r})")
+        params.append(f"amount={normalised}")
+    for flag, value in (("--btc-label", label), ("--btc-message", message)):
+        if value is None:
+            continue
+        if not value.strip():
+            raise ValueError(f"{flag} must not be empty")
+        params.append(f"{flag[6:]}={quote(value, safe='')}")
+    payload = f"bitcoin:{address}"
+    if params:
+        payload += "?" + "&".join(params)
+    return payload
+
+
+_ETH_ADDRESS_RE = re.compile(r"^0[xX][0-9a-fA-F]{40}$")
+
+
+def _validate_ethereum_address(address: str, flag: str) -> str:
+    """Check *address* is ``0x`` + 40 hex digits; return it with a
+    lowercase ``0x`` prefix (hex case kept as given — an EIP-55
+    checksummed address stays checksummed). The EIP-55 checksum
+    itself is not verified (that needs Keccak-256, which the
+    stdlib does not provide)."""
+    address = address.strip()
+    if not address:
+        raise ValueError(f"{flag} address must not be empty")
+    if not _ETH_ADDRESS_RE.match(address):
+        raise ValueError(
+            f"{flag} must be an Ethereum address (0x + 40 hex digits; "
+            f"got {address!r})")
+    return "0x" + address[2:]
+
+
+def build_ethereum_payload(address: str, amount: str | None = None,
+                           chain_id: str | None = None,
+                           token: str | None = None,
+                           token_decimals: int | None = None) -> str:
+    """Build an EIP-681 ``ethereum:`` payment payload.
+
+    Native ETH: ``ethereum:<address>[@<chainId>][?value=<wei>]`` —
+    *amount* is in ETH (at most 18 decimal places) and is converted
+    exactly to wei, the unit EIP-681's ``value`` is denominated in.
+    ERC-20: with *token* (the token contract address) the payload is
+    ``ethereum:<token>[@<chainId>]/transfer?address=<recipient>``
+    plus ``&uint256=<base units>`` when *amount* is given, where
+    *amount* is in whole tokens and *token_decimals* (default 18,
+    e.g. 6 for USDC) sets the base-unit conversion. *chain_id* is
+    the EIP-155 chain id (1 = mainnet, the default when omitted).
+    """
+    recipient = _validate_ethereum_address(address, "--ethereum")
+    chain = ""
+    if chain_id is not None:
+        chain_id = chain_id.strip()
+        if len(chain_id) > 19 or not chain_id.isdigit() \
+                or int(chain_id) < 1:
+            raise ValueError(
+                f"--eth-chain-id must be a positive integer like 1 "
+                f"(mainnet) or 137 (Polygon); got {chain_id!r}")
+        chain = f"@{int(chain_id)}"
+    if token is None:
+        if token_decimals is not None:
+            raise ValueError(
+                "--eth-token-decimals only applies with --eth-token")
+        payload = f"ethereum:{recipient}{chain}"
+        if amount is not None:
+            normalised = _parse_positive_amount(amount, "--eth-amount", 18)
+            wei = _amount_to_base_units(normalised, 18)
+            if wei >= 2 ** 256:
+                raise ValueError("--eth-amount is too large (exceeds uint256 wei)")
+            payload += f"?value={wei}"
+        return payload
+    token_address = _validate_ethereum_address(token, "--eth-token")
+    decimals = 18 if token_decimals is None else token_decimals
+    if not 0 <= decimals <= MAX_TOKEN_DECIMALS:
+        raise ValueError(
+            f"--eth-token-decimals must be between 0 and "
+            f"{MAX_TOKEN_DECIMALS} (got {decimals}); it is the token's "
+            "decimals() value, e.g. 6 for USDC, 18 for most tokens")
+    payload = (f"ethereum:{token_address}{chain}"
+               f"/transfer?address={recipient}")
+    if amount is not None:
+        normalised = _parse_positive_amount(
+            amount, "--eth-amount", decimals)
+        units = _amount_to_base_units(normalised, decimals)
+        if units >= 2 ** 256:
+            raise ValueError(
+                "--eth-amount is too large (exceeds uint256 base units)")
+        payload += f"&uint256={units}"
     return payload
 
 
@@ -805,7 +1075,7 @@ def normalise_url(url: str) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="qr_generator.py",
-        description="Generate a QR code PNG or SVG from text, a URL, WiFi credentials, an email address, an SMS number, a phone or WhatsApp number, a map location, a vCard or MECARD contact, or a calendar event.",
+        description="Generate a QR code PNG or SVG from text, a URL, WiFi credentials, an email address, an SMS number, a phone or WhatsApp number, a Bitcoin or Ethereum payment request, a map location, a vCard or MECARD contact, or a calendar event.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
@@ -828,6 +1098,17 @@ def build_parser() -> argparse.ArgumentParser:
                              "format to encode as a https://wa.me/ "
                              "link (scanning opens the chat; add a "
                              "pre-filled message with --whatsapp-text)")
+    source.add_argument("--bitcoin", metavar="ADDRESS",
+                        help="Bitcoin address to encode as a BIP21 "
+                             "bitcoin: payment request (scanning opens "
+                             "a wallet pre-filled; add --btc-amount/ "
+                             "--btc-label/--btc-message)")
+    source.add_argument("--ethereum", metavar="ADDRESS",
+                        help="Ethereum address to encode as an EIP-681 "
+                             "ethereum: payment request (scanning opens "
+                             "a wallet pre-filled; add --eth-amount, "
+                             "--eth-chain-id, or --eth-token for an "
+                             "ERC-20 transfer)")
     source.add_argument("--geo", metavar="LAT,LON",
                         help="map location to encode as a geo: link "
                              "(e.g. --geo \"37.7749,-122.4194\"; add a "
@@ -855,7 +1136,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="batch mode: read one payload per line from "
                              "FILE (blank lines and #-comments skipped) and "
                              "write one QR code per line into --out-dir; "
-                             "cannot be combined with --text/--url/--wifi/--email/--sms/--phone/--whatsapp/--geo/--vcard/--contact/--calendar "
+                             "cannot be combined with --text/--url/--wifi/--email/--sms/--phone/--whatsapp/--bitcoin/--ethereum/--geo/--vcard/--contact/--calendar "
                              "or --out")
     parser.add_argument("--out-dir", metavar="DIR", default=None,
                         help="output directory for --batch mode "
@@ -885,6 +1166,34 @@ def build_parser() -> argparse.ArgumentParser:
                         help="message text for --whatsapp (percent-encoded "
                              "into the wa.me link as ?text=, so spaces, "
                              "newlines and '&' survive as literal text)")
+    parser.add_argument("--btc-amount", metavar="BTC", default=None,
+                        help="amount in BTC for --bitcoin (positive "
+                             "decimal, at most 8 decimal places)")
+    parser.add_argument("--btc-label", metavar="TEXT", default=None,
+                        help="label for --bitcoin (the recipient name "
+                             "wallets show; percent-encoded)")
+    parser.add_argument("--btc-message", metavar="TEXT", default=None,
+                        help="message for --bitcoin (what the payment "
+                             "is for; percent-encoded)")
+    parser.add_argument("--eth-amount", metavar="AMOUNT", default=None,
+                        help="amount for --ethereum: in ETH (converted "
+                             "to wei for EIP-681), or in whole tokens "
+                             "with --eth-token (converted to base "
+                             "units via --eth-token-decimals)")
+    parser.add_argument("--eth-chain-id", metavar="ID", default=None,
+                        help="EIP-155 chain id for --ethereum, e.g. 1 "
+                             "(mainnet, the default when omitted), "
+                             "137 (Polygon), 8453 (Base)")
+    parser.add_argument("--eth-token", metavar="CONTRACT", default=None,
+                        help="ERC-20 token contract address for "
+                             "--ethereum: encodes a transfer of that "
+                             "token to the --ethereum address instead "
+                             "of native ETH")
+    parser.add_argument("--eth-token-decimals", metavar="N", type=int,
+                        default=None,
+                        help="decimals of the --eth-token token, 0-36 "
+                             "(default: 18; USDC/USDT use 6) — sets "
+                             "how --eth-amount converts to base units")
     parser.add_argument("--geo-label", metavar="TEXT", default=None,
                         help="place name for --geo (percent-encoded into "
                              "the geo: link as ?q=, so the map shows the "
@@ -1017,6 +1326,15 @@ def resolve_payload(args: argparse.Namespace) -> str:
         return build_phone_payload(args.phone)
     if args.whatsapp is not None:
         return build_whatsapp_payload(args.whatsapp, args.whatsapp_text)
+    if args.bitcoin is not None:
+        return build_bitcoin_payload(args.bitcoin, amount=args.btc_amount,
+                                     label=args.btc_label,
+                                     message=args.btc_message)
+    if args.ethereum is not None:
+        return build_ethereum_payload(
+            args.ethereum, amount=args.eth_amount,
+            chain_id=args.eth_chain_id, token=args.eth_token,
+            token_decimals=args.eth_token_decimals)
     if args.geo is not None:
         return build_geo_payload(args.geo, args.geo_label)
     if args.vcard is not None:
@@ -1562,20 +1880,21 @@ def main(argv: list[str] | None = None) -> int:
                   or args.wifi is not None or args.email is not None
                   or args.sms is not None
                   or args.phone is not None or args.whatsapp is not None
+                  or args.bitcoin is not None or args.ethereum is not None
                   or args.geo is not None or args.vcard is not None
                   or args.contact is not None
                   or args.calendar is not None)
     if args.batch is not None:
         if has_source:
             print("error: --batch cannot be combined with "
-                  "--text/--url/--wifi/--email/--sms/--phone/--whatsapp/--geo/--vcard/--contact/--calendar", file=sys.stderr)
+                  "--text/--url/--wifi/--email/--sms/--phone/--whatsapp/--bitcoin/--ethereum/--geo/--vcard/--contact/--calendar", file=sys.stderr)
             return 2
         if args.out is not None:
             print("error: --batch writes into a directory; use --out-dir "
                   "instead of --out", file=sys.stderr)
             return 2
     elif not has_source:
-        print("error: one of --text, --url, --wifi, --email, --sms, --phone, --whatsapp, --geo, --vcard, --contact, --calendar or "
+        print("error: one of --text, --url, --wifi, --email, --sms, --phone, --whatsapp, --bitcoin, --ethereum, --geo, --vcard, --contact, --calendar or "
               "--batch is required",
               file=sys.stderr)
         return 2
@@ -1601,6 +1920,20 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.whatsapp is None and args.whatsapp_text is not None:
         print("error: --whatsapp-text only applies with --whatsapp",
+              file=sys.stderr)
+        return 2
+    if args.bitcoin is None and (args.btc_amount is not None
+                                 or args.btc_label is not None
+                                 or args.btc_message is not None):
+        print("error: --btc-amount/--btc-label/--btc-message only "
+              "apply with --bitcoin", file=sys.stderr)
+        return 2
+    if args.ethereum is None and (args.eth_amount is not None
+                                  or args.eth_chain_id is not None
+                                  or args.eth_token is not None
+                                  or args.eth_token_decimals is not None):
+        print("error: --eth-amount/--eth-chain-id/--eth-token/"
+              "--eth-token-decimals only apply with --ethereum",
               file=sys.stderr)
         return 2
     if args.geo is None and args.geo_label is not None:
@@ -1696,7 +2029,9 @@ def main(argv: list[str] | None = None) -> int:
         # error, exit 2 like the other misuse errors above; other
         # payload errors keep their existing exit 1.
         return 2 if (args.calendar is not None or args.phone is not None
-                     or args.whatsapp is not None) else 1
+                     or args.whatsapp is not None
+                     or args.bitcoin is not None
+                     or args.ethereum is not None) else 1
     try:
         version, effective_ec = resolve_version_and_ec(
             payload, error_correction, args.qr_version, args.ecc_boost)

@@ -1821,3 +1821,184 @@ class TestCalendarYearZeroPadding(unittest.TestCase):
     def test_modern_year_unchanged(self):
         payload = qg.build_calendar_payload("Now", "2026-12-25T10:00")
         self.assertIn("DTSTART:20261225T100000", payload)
+
+
+class TestCryptoPaymentPayload(unittest.TestCase):
+    """--bitcoin (BIP21) / --ethereum (EIP-681) (v1.16.0), plus the
+    WhatsApp leading-zero regression fix."""
+
+    BTC_LEGACY = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+    BTC_P2SH = "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy"
+    BTC_BECH32 = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+    BTC_TAPROOT = "bc1p5d7rjq7g6rdk2yhzks9smlaqtedr4dekq08ge8ztwac72sfr9rusxg3297"
+    ETH = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+    USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_bitcoin_bare_and_full(self):
+        self.assertEqual(qg.build_bitcoin_payload(self.BTC_LEGACY),
+                         f"bitcoin:{self.BTC_LEGACY}")
+        self.assertEqual(
+            qg.build_bitcoin_payload(self.BTC_P2SH, amount="0.1000",
+                                     label="Coffee & Co",
+                                     message="Table 5?"),
+            f"bitcoin:{self.BTC_P2SH}?amount=0.1"
+            "&label=Coffee%20%26%20Co&message=Table%205%3F")
+
+    def test_bitcoin_address_forms(self):
+        for addr in (self.BTC_BECH32, self.BTC_TAPROOT,
+                     "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+                     self.BTC_BECH32.upper()):
+            with self.subTest(addr=addr):
+                self.assertEqual(qg.build_bitcoin_payload(addr),
+                                 f"bitcoin:{addr}")
+
+    def test_bitcoin_bad_addresses_rejected(self):
+        for bad in ("", "  ", "not-an-address",
+                    # One character off: checksum must catch it.
+                    "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb",
+                    "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5",
+                    # Mixed-case bech32 is invalid (BIP173).
+                    "bc1Qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+                    # Base58 excludes 0, O, I, l.
+                    "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfN0"):
+            with self.subTest(addr=bad):
+                with self.assertRaisesRegex(ValueError, "--bitcoin"):
+                    qg.build_bitcoin_payload(bad)
+
+    def test_bitcoin_amount_validation(self):
+        self.assertIn("amount=0.00000001", qg.build_bitcoin_payload(
+            self.BTC_BECH32, amount="0.00000001"))  # 1 satoshi
+        for bad in ("0", "0.0", "-1", "+1", "1e-3", "1,000", ".5",
+                    "0.000000001",  # below satoshi precision
+                    "21000001", "abc", ""):
+            with self.subTest(amount=bad):
+                with self.assertRaisesRegex(ValueError, "--btc-amount"):
+                    qg.build_bitcoin_payload(self.BTC_BECH32, amount=bad)
+        with self.assertRaisesRegex(ValueError, "--btc-label"):
+            qg.build_bitcoin_payload(self.BTC_BECH32, label="  ")
+
+    def test_ethereum_native(self):
+        self.assertEqual(qg.build_ethereum_payload(self.ETH),
+                         f"ethereum:{self.ETH}")
+        # 0.01 ETH = 10^16 wei, converted exactly (no float).
+        self.assertEqual(
+            qg.build_ethereum_payload(self.ETH, amount="0.01"),
+            f"ethereum:{self.ETH}?value=10000000000000000")
+        self.assertEqual(
+            qg.build_ethereum_payload(self.ETH, amount="1.5",
+                                      chain_id="8453"),
+            f"ethereum:{self.ETH}@8453?value=1500000000000000000")
+
+    def test_ethereum_erc20_transfer(self):
+        self.assertEqual(
+            qg.build_ethereum_payload(self.ETH, amount="25",
+                                      chain_id="137", token=self.USDC,
+                                      token_decimals=6),
+            f"ethereum:{self.USDC}@137/transfer?address={self.ETH}"
+            "&uint256=25000000")
+        # No amount: wallet prompts for it. Default decimals = 18.
+        self.assertEqual(
+            qg.build_ethereum_payload(self.ETH, token=self.USDC),
+            f"ethereum:{self.USDC}/transfer?address={self.ETH}")
+        self.assertIn("uint256=2000000000000000000",
+                      qg.build_ethereum_payload(self.ETH, amount="2",
+                                                token=self.USDC))
+
+    def test_ethereum_validation(self):
+        for bad in ("", "d8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
+                    "0x1234", "0x" + "g" * 40, self.ETH + "00"):
+            with self.subTest(addr=bad):
+                with self.assertRaisesRegex(ValueError, "--ethereum"):
+                    qg.build_ethereum_payload(bad)
+        for kwargs, flag in (
+                ({"amount": "0"}, "--eth-amount"),
+                ({"amount": "0.0000000000000000001"}, "--eth-amount"),
+                ({"chain_id": "0"}, "--eth-chain-id"),
+                ({"chain_id": "-1"}, "--eth-chain-id"),
+                ({"chain_id": "mainnet"}, "--eth-chain-id"),
+                ({"token": "0x1234"}, "--eth-token"),
+                ({"token": self.USDC, "token_decimals": 37},
+                 "--eth-token-decimals"),
+                ({"token_decimals": 6}, "--eth-token-decimals")):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(ValueError, flag):
+                    qg.build_ethereum_payload(self.ETH, **kwargs)
+
+    def test_cli_crypto_end_to_end(self):
+        for argv, name in (
+                (("--bitcoin", self.BTC_BECH32, "--btc-amount", "0.001",
+                  "--btc-label", "Coffee"), "btc.png"),
+                (("--ethereum", self.ETH, "--eth-amount", "0.01"),
+                 "eth.png")):
+            out = str(self.dir / name)
+            code, stdout, err = run_cli(*argv, "--out", out)
+            self.assertEqual(code, 0, msg=err)
+            self.assertIn("QR code written", stdout)
+            with Image.open(out) as img:
+                img.verify()
+
+    def test_cli_crypto_bad_input_exits_2(self):
+        for argv in (("--bitcoin", "not-an-address"),
+                     ("--bitcoin", self.BTC_BECH32,
+                      "--btc-amount", "-1"),
+                     ("--ethereum", "0x1234"),
+                     ("--ethereum", self.ETH, "--eth-chain-id", "0")):
+            with self.subTest(argv=argv):
+                code, _, err = run_cli(*argv, "--out",
+                                       str(self.dir / "x.png"))
+                self.assertEqual(code, 2, msg=err)
+                self.assertFalse((self.dir / "x.png").exists())
+
+    def test_cli_crypto_flags_need_their_source(self):
+        for argv, needle in (
+                (("--text", "hi", "--btc-amount", "0.1"),
+                 "only apply with --bitcoin"),
+                (("--ethereum", self.ETH, "--btc-label", "x"),
+                 "only apply with --bitcoin"),
+                (("--text", "hi", "--eth-amount", "0.1"),
+                 "only apply with --ethereum"),
+                (("--bitcoin", self.BTC_BECH32, "--eth-token", self.USDC),
+                 "only apply with --ethereum"),
+                (("--text", "hi", "--eth-token-decimals", "6"),
+                 "only apply with --ethereum")):
+            with self.subTest(argv=argv):
+                code, _, err = run_cli(*argv, "--out",
+                                       str(self.dir / "x.png"))
+                self.assertEqual(code, 2, msg=err)
+                self.assertIn(needle, err)
+
+    def test_cli_crypto_conflicts_with_other_modes(self):
+        for argv in (("--bitcoin", self.BTC_BECH32, "--text", "hi"),
+                     ("--ethereum", self.ETH, "--bitcoin", self.BTC_BECH32)):
+            code, _, err = run_cli(*argv, "--out", str(self.dir / "x.png"))
+            self.assertEqual(code, 2, msg=err)
+            self.assertIn("not allowed with", err)
+        batch = self.dir / "payloads.txt"
+        batch.write_text("hello\n", encoding="utf-8")
+        for flag, value in (("--bitcoin", self.BTC_BECH32),
+                            ("--ethereum", self.ETH)):
+            code, _, err = run_cli("--batch", str(batch), flag, value)
+            self.assertEqual(code, 2, msg=err)
+            self.assertIn("cannot be combined", err)
+
+    def test_whatsapp_leading_zero_rejected(self):
+        # Regression: a local number with its trunk 0 (0812...) used
+        # to encode https://wa.me/0812..., which WhatsApp rejects;
+        # wa.me needs the country code instead of the 0.
+        for bad in ("081234567890", "+081234567890", "0 812-3456-7890"):
+            with self.subTest(number=bad):
+                with self.assertRaisesRegex(ValueError, "country code"):
+                    qg.build_whatsapp_payload(bad)
+        self.assertEqual(qg.build_whatsapp_payload("6281234567890"),
+                         "https://wa.me/6281234567890")
+        code, _, err = run_cli("--whatsapp", "081234567890",
+                               "--out", str(self.dir / "x.png"))
+        self.assertEqual(code, 2)
+        self.assertIn("country code", err)

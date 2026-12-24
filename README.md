@@ -2,7 +2,7 @@
 
 A small, dependency-light command-line tool that generates a QR code **PNG
 or SVG** from plain text, a URL, WiFi credentials, an email address, an SMS
-number, a phone or WhatsApp number, a map location, a vCard or MECARD contact, or a calendar event. Offline, no accounts, no keys.
+number, a phone or WhatsApp number, a Bitcoin or Ethereum payment request, a map location, a vCard or MECARD contact, or a calendar event. Offline, no accounts, no keys.
 
 ## Install
 
@@ -43,6 +43,15 @@ python qr_generator.py --sms "+1 555-010-2030" --sms-body "Hello, this is me!" -
 python qr_generator.py --phone "+1 555-010-2030" --out call.png
 python qr_generator.py --whatsapp "+1 555-010-2030" --out wa.png
 python qr_generator.py --whatsapp "+1 555-010-2030" --whatsapp-text "Hello, this is me!" --out wa.png
+
+# Bitcoin / Ethereum payment requests (new in v1.16.0) — scanning opens a
+# wallet pre-filled (BIP21 / EIP-681; addresses are checksum/shape checked,
+# amounts are exact decimals, never floats)
+python qr_generator.py --bitcoin bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4 --btc-amount 0.001 --btc-label "Coffee" --btc-message "Table 5" --out btc.png
+python qr_generator.py --ethereum 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045 --eth-amount 0.01 --out eth.png
+# ERC-20 transfer instead of native ETH (USDC: 6 decimals; --eth-chain-id
+# picks the network, 1 = mainnet when omitted)
+python qr_generator.py --ethereum 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045 --eth-token 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48 --eth-token-decimals 6 --eth-amount 25 --out usdc.png
 
 # vCard contact — scanning the code adds the contact to the phone
 python qr_generator.py --vcard "Ada Lovelace" --vcard-phone "+44 20 7946 0958" --vcard-email ada@example.com --vcard-org "Analytical Engines" --out ada.png
@@ -111,6 +120,15 @@ python qr_generator.py --text "Hello, world!" --border-radius 0.3 --format svg -
 | `--phone NUMBER` | Phone number to encode as a `tel:` link (separators stripped, leading `+` kept; 3–15 digits, so short codes work) | — |
 | `--whatsapp NUMBER` | WhatsApp number in full international format to encode as a `https://wa.me/<digits>` link (separators and leading `+` stripped; 7–15 digits) | — |
 | `--whatsapp-text TEXT` | Message text for `--whatsapp` (percent-encoded into the link as `?text=`) | — |
+| `--bitcoin ADDRESS` | Bitcoin address to encode as a BIP21 `bitcoin:` payment request (base58check `1...`/`3...` or bech32 `bc1...`, checksum verified) | — |
+| `--btc-amount BTC` | Amount in BTC for `--bitcoin` (positive decimal, at most 8 decimal places, max 21,000,000) | — |
+| `--btc-label TEXT` | Label for `--bitcoin` (recipient name wallets show; percent-encoded) | — |
+| `--btc-message TEXT` | Message for `--bitcoin` (what the payment is for; percent-encoded) | — |
+| `--ethereum ADDRESS` | Ethereum address (`0x` + 40 hex) to encode as an EIP-681 `ethereum:` payment request | — |
+| `--eth-amount AMOUNT` | Amount for `--ethereum`: in ETH (converted exactly to wei), or in whole tokens with `--eth-token` | — |
+| `--eth-chain-id ID` | EIP-155 chain id for `--ethereum` (e.g. `137` Polygon, `8453` Base) | mainnet (omitted) |
+| `--eth-token CONTRACT` | ERC-20 token contract for `--ethereum`: encodes `transfer` of that token to the address instead of native ETH | — |
+| `--eth-token-decimals N` | Decimals of the `--eth-token` token, 0–36 (USDC/USDT use 6) | `18` |
 | `--geo LAT,LON` | Map location to encode as a `geo:` link (latitude -90..90, longitude -180..180) | — |
 | `--geo-label TEXT` | Place name for `--geo` (percent-encoded as `?q=`, so the map shows the name as well as the pin) | — |
 | `--vcard NAME` | Contact name to encode as a vCard 3.0 contact card | — |
@@ -150,11 +168,12 @@ python qr_generator.py --text "Hello, world!" --border-radius 0.3 --format svg -
 | `--out-dir DIR` | Output directory for `--batch` mode (created if needed) | `qr-batch` |
 | `--version` | Print version and exit | — |
 
-Exactly one of `--text`, `--url`, `--wifi`, `--email`, `--sms`, `--phone`, `--whatsapp`, `--geo`, `--vcard`, `--contact`, `--calendar`, or `--batch` is required.
-`--batch` cannot be combined with `--text`/`--url`/`--wifi`/`--email`/`--sms`/`--phone`/`--whatsapp`/`--geo`/`--vcard`/`--contact`/`--calendar` or with
+Exactly one of `--text`, `--url`, `--wifi`, `--email`, `--sms`, `--phone`, `--whatsapp`, `--bitcoin`, `--ethereum`, `--geo`, `--vcard`, `--contact`, `--calendar`, or `--batch` is required.
+`--batch` cannot be combined with `--text`/`--url`/`--wifi`/`--email`/`--sms`/`--phone`/`--whatsapp`/`--bitcoin`/`--ethereum`/`--geo`/`--vcard`/`--contact`/`--calendar` or with
 `--out` (use `--out-dir` instead). `--password`/`--auth`/`--wifi-hidden` only apply with
 `--wifi`, `--email-subject`/`--email-body` only with `--email`, `--sms-body`
-only with `--sms`, `--whatsapp-text` only with `--whatsapp`, `--geo-label`
+only with `--sms`, `--whatsapp-text` only with `--whatsapp`,
+`--btc-*` only with `--bitcoin`, `--eth-*` only with `--ethereum`, `--geo-label`
 only with `--geo`, the
 `--vcard-*` fields only with `--vcard`, the
 `--contact-*` fields only with `--contact`, and the
@@ -291,9 +310,26 @@ python qr_generator.py --batch tables.txt --out-dir codes/
   Letters and other junk are rejected, as are unbalanced parentheses
   and digit counts outside 3–15 (`--phone`, so short codes like `112`
   work) / 7–15 (`--whatsapp`, a full international number — country
-  code first, e.g. `62...` for Indonesia, not `08...`); bad numbers
-  exit 2. The tool cannot check that a number is actually registered
+  code first, e.g. `62...` for Indonesia, not `08...`; a leading `0`
+  is rejected since v1.16.0 — it used to encode a `wa.me/08...` link
+  WhatsApp refuses); bad numbers exit 2. The tool cannot check that a number is actually registered
   on WhatsApp.
+- **Crypto payment payloads follow BIP21 / EIP-681.** `--bitcoin`
+  (new in v1.16.0) encodes `bitcoin:<address>?amount=&label=&message=`;
+  the address checksum is verified (base58check `1...`/`3...` and
+  bech32/bech32m `bc1q...`/`bc1p...`, testnet included), so a typo'd
+  address is refused instead of encoding a payment to nowhere. The
+  amount is in BTC, at most 8 decimal places (satoshi precision).
+  `--ethereum` encodes EIP-681: native ETH as
+  `ethereum:<address>[@chainId]?value=<wei>` (`--eth-amount` is in ETH
+  and converted exactly — amounts are parsed as decimal strings, never
+  floats), or an ERC-20 transfer as
+  `ethereum:<token>[@chainId]/transfer?address=<recipient>&uint256=<base units>`
+  with `--eth-token` (+ `--eth-token-decimals`, default 18; USDC/USDT
+  use 6). The EIP-55 address checksum is not verified (shape only:
+  `0x` + 40 hex), and the tool cannot check that an address belongs to
+  anyone or that a token contract is the real one — verify both before
+  printing. Bad addresses/amounts exit 2.
 - **vCard payloads follow vCard 3.0.** `--vcard NAME` writes `N` (last
   word as family name) and `FN`, plus `ORG`, `TITLE`, one `TEL;TYPE=CELL`
   line per `--vcard-phone`, `EMAIL` and `URL` when given. Values are
@@ -343,6 +379,13 @@ python qr_generator.py --batch tables.txt --out-dir codes/
 
 ## Changelog
 
+- **v1.16.0** — `--bitcoin` / `--btc-amount` / `--btc-label` /
+  `--btc-message` (BIP21 payment QR codes, address checksum verified)
+  and `--ethereum` / `--eth-amount` / `--eth-chain-id` / `--eth-token` /
+  `--eth-token-decimals` (EIP-681 native-ETH and ERC-20 transfer
+  payment QR codes, exact decimal-to-wei/base-unit conversion);
+  `--whatsapp` numbers with a leading `0` are now rejected (they
+  encoded `wa.me/08...` links WhatsApp refuses).
 - **v1.15.0** — `--phone` (`tel:` call QR codes) and `--whatsapp` /
   `--whatsapp-text` (`https://wa.me/` chat QR codes with an optional
   pre-filled message); calendar `DTSTART`/`DTEND` years below 1000 are
